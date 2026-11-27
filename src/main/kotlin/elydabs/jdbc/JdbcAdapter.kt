@@ -20,6 +20,7 @@ import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.sql.Statement
 import java.sql.Types
+import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
@@ -67,10 +68,14 @@ internal object JdbcAdapter {
         enableWal: Boolean,
         busyTimeout: Duration,
         readOnly: Boolean = false,
+        immediateTransactions: Boolean = false,
         initHook: ((Connection) -> Unit)? = null,
     ): Connection {
+        val props = Properties().apply {
+            if (immediateTransactions) setProperty("transaction_mode", "IMMEDIATE")
+        }
         val conn = try {
-            DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
+            DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}", props)
         } catch (e: SQLException) {
             throw ConnectionFailureException(
                 message = "Failed to open SQLite connection: ${e.message}",

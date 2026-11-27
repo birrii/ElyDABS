@@ -48,7 +48,10 @@ internal class ExecutionLanes(
     val availableReaderPermits: Int get() = readerSemaphore?.availablePermits ?: 0
     val totalConnections: Int get() = 1 + readerConnections.size
 
-    suspend fun <R> withWriter(block: (Connection, StatementCancelSlot) -> R): R {
+    suspend fun <R> withWriter(block: (Connection, StatementCancelSlot) -> R): R =
+        withWriterConnection { conn -> runOnLane(writerDispatcher, conn, block) }
+
+    suspend fun <R> withWriterConnection(block: suspend (Connection) -> R): R {
         currentCoroutineContext().ensureActive()
         try {
             withTimeout(writeAcquireTimeout) { writerMutex.lock() }
@@ -57,15 +60,20 @@ internal class ExecutionLanes(
             throw LockTimeoutException("Timed out after $writeAcquireTimeout waiting for writer lane", e)
         }
         try {
-            return runOnLane(writerDispatcher, writerConnection, block)
+            return block(writerConnection)
         } finally {
             writerMutex.unlock()
         }
     }
 
-    suspend fun <R> withReader(block: (Connection, StatementCancelSlot) -> R): R {
-        val sem = readerSemaphore ?: return withWriter(block)
-        val disp = readerDispatcher ?: return withWriter(block)
+    suspend fun <R> withReader(block: (Connection, StatementCancelSlot) -> R): R =
+        withReaderConnection { conn ->
+            val disp = readerDispatcher ?: writerDispatcher
+            runOnLane(disp, conn, block)
+        }
+
+    suspend fun <R> withReaderConnection(block: suspend (Connection) -> R): R {
+        val sem = readerSemaphore ?: return withWriterConnection(block)
         currentCoroutineContext().ensureActive()
         try {
             withTimeout(readAcquireTimeout) { sem.acquire() }
@@ -78,12 +86,18 @@ internal class ExecutionLanes(
             throw IllegalStateException("Reader permit acquired but no idle reader connection available")
         }
         try {
-            return runOnLane(disp, conn, block)
+            return block(conn)
         } finally {
             idleReaders.offer(conn)
             sem.release()
         }
     }
+
+    suspend fun <R> runOnWriterLane(connection: Connection, block: (Connection, StatementCancelSlot) -> R): R =
+        runOnLane(writerDispatcher, connection, block)
+
+    suspend fun <R> runOnReaderLane(connection: Connection, block: (Connection, StatementCancelSlot) -> R): R =
+        runOnLane(readerDispatcher ?: writerDispatcher, connection, block)
 
     private suspend fun <R> runOnLane(
         dispatcher: CoroutineDispatcher,

@@ -2,6 +2,7 @@ package elydabs.runtime
 
 import elydabs.jdbc.JdbcAdapter
 import elydabs.jdbc.StatementCancelSlot
+import elydabs.query.CommitOutcomeUncertainException
 import elydabs.query.CompiledStatement
 import elydabs.query.CreateTableStatement
 import elydabs.query.DatabaseClosedException
@@ -14,6 +15,7 @@ import elydabs.query.RawRow
 import elydabs.query.Row
 import elydabs.query.SelectBuilder
 import elydabs.query.SelectStatement
+import elydabs.query.TransactionFailureException
 import elydabs.query.TruncateTableStatement
 import elydabs.query.UnsupportedCapabilityException
 import elydabs.query.UpdateBuilder
@@ -38,6 +40,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.sql.Connection
+import java.sql.SQLException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -201,6 +204,8 @@ class Database internal constructor(val config: DatabaseConfig) {
                     path = config.sqlite.path,
                     enableWal = config.sqlite.wal,
                     busyTimeout = config.sqlite.busyTimeout,
+                    readOnly = false,
+                    immediateTransactions = true,
                     initHook = initHook,
                 )
                 opened += writer
@@ -290,6 +295,113 @@ class Database internal constructor(val config: DatabaseConfig) {
         }
     }
 
+    suspend fun <R> transaction(block: suspend () -> R): R {
+        currentCoroutineContext().ensureActive()
+        val existingCtx = currentCoroutineContext()[TransactionContext]
+        if (existingCtx?.get(this) != null) {
+            throw TransactionFailureException("Nested transactions on the same database are not supported")
+        }
+        val activeLanes = requireOpenLanes()
+        inFlight.incrementAndGet()
+        try {
+            if (_state.get() != DatabaseState.OPEN) {
+                throw DatabaseClosedException("Database is ${_state.get()}")
+            }
+            return activeLanes.withWriterConnection { conn ->
+                activeLanes.runOnWriterLane(conn) { c, _ ->
+                    try {
+                        c.autoCommit = false
+                    } catch (e: SQLException) {
+                        throw TransactionFailureException("Failed to start write transaction: ${e.message}", e, e.sqlState, e.errorCode)
+                    }
+                }
+                val tx = ActiveTransaction(conn, isReadOnly = false, lanes = activeLanes)
+                val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
+                var committed = false
+                try {
+                    val result = withContext(nextCtx) { block() }
+                    currentCoroutineContext().ensureActive()
+                    tx.markInactive()
+                    activeLanes.runOnWriterLane(conn) { c, _ ->
+                        try {
+                            c.commit()
+                            committed = true
+                        } catch (e: SQLException) {
+                            throw CommitOutcomeUncertainException(
+                                "Commit failed; transaction outcome may be uncertain: ${e.message}",
+                                e,
+                                e.sqlState,
+                                e.errorCode,
+                            )
+                        }
+                    }
+                    result
+                } finally {
+                    tx.markInactive()
+                    withContext(NonCancellable) {
+                        activeLanes.runOnWriterLane(conn) { c, _ ->
+                            if (!committed) {
+                                runCatching { c.rollback() }
+                            }
+                            runCatching { c.autoCommit = true }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
+                drained.get()?.complete(Unit)
+            }
+        }
+    }
+
+    suspend fun <R> readTransaction(block: suspend () -> R): R {
+        currentCoroutineContext().ensureActive()
+        val existingCtx = currentCoroutineContext()[TransactionContext]
+        if (existingCtx?.get(this) != null) {
+            throw TransactionFailureException("Nested transactions on the same database are not supported")
+        }
+        val activeLanes = requireOpenLanes()
+        inFlight.incrementAndGet()
+        try {
+            if (_state.get() != DatabaseState.OPEN) {
+                throw DatabaseClosedException("Database is ${_state.get()}")
+            }
+            return activeLanes.withReaderConnection { conn ->
+                activeLanes.runOnReaderLane(conn) { c, _ ->
+                    try {
+                        c.autoCommit = false
+                        // Establish WAL read snapshot immediately before block() executes
+                        c.createStatement().use { st ->
+                            st.executeQuery("SELECT 1 FROM sqlite_master LIMIT 1").close()
+                        }
+                    } catch (e: SQLException) {
+                        runCatching { c.rollback() }
+                        runCatching { c.autoCommit = true }
+                        throw TransactionFailureException("Failed to start read transaction: ${e.message}", e, e.sqlState, e.errorCode)
+                    }
+                }
+                val tx = ActiveTransaction(conn, isReadOnly = true, lanes = activeLanes)
+                val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
+                try {
+                    withContext(nextCtx) { block() }
+                } finally {
+                    tx.markInactive()
+                    withContext(NonCancellable) {
+                        activeLanes.runOnReaderLane(conn) { c, _ ->
+                            runCatching { c.rollback() }
+                            runCatching { c.autoCommit = true }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
+                drained.get()?.complete(Unit)
+            }
+        }
+    }
+
     fun <T : Table> table(table: T): BoundTable<T> {
         table.freeze()
         return BoundTable(this, table)
@@ -364,12 +476,14 @@ class Database internal constructor(val config: DatabaseConfig) {
         isWrite: Boolean,
         block: (Connection, StatementCancelSlot) -> R,
     ): R {
-        // Step 1: check lifecycle state before acquiring any lane
         currentCoroutineContext().ensureActive()
+        val activeTx = currentCoroutineContext()[TransactionContext]?.get(this)
+        if (activeTx != null) {
+            return activeTx.execute(isWrite = isWrite, block = block)
+        }
         val activeLanes = requireOpenLanes()
         inFlight.incrementAndGet()
         try {
-            // Re-check state after incrementing inFlight to prevent racing with close()
             if (_state.get() != DatabaseState.OPEN) {
                 throw DatabaseClosedException("Database is ${_state.get()}")
             }

@@ -37,6 +37,30 @@ class LockTimeoutException(
     vendorCode: Int? = null,
 ) : DatabaseException(message, cause, sqlState, vendorCode)
 
+open class TransactionFailureException(
+    message: String,
+    cause: Throwable? = null,
+    sqlState: String? = null,
+    vendorCode: Int? = null,
+) : DatabaseException(message, cause, sqlState, vendorCode)
+
+class CommitOutcomeUncertainException(
+    message: String,
+    cause: Throwable? = null,
+    sqlState: String? = null,
+    vendorCode: Int? = null,
+) : TransactionFailureException(message, cause, sqlState, vendorCode)
+
+class AffectedRowsMismatchException(
+    val expected: Int,
+    val actual: Int,
+) : DatabaseException("Expected $expected affected row(s), but got $actual")
+
+fun Int.requireAffectedRows(expected: Int): Int {
+    if (this != expected) throw AffectedRowsMismatchException(expected, this)
+    return this
+}
+
 class UnsupportedCapabilityException(message: String) : DatabaseException(message)
 class MissingColumnException(message: String) : DatabaseException(message)
 class InvalidQueryException(message: String) : DatabaseException(message)
