@@ -1,0 +1,138 @@
+package elydabs.jdbc
+
+import elydabs.query.Binding
+import elydabs.query.CompiledStatement
+import elydabs.query.CreateTableStatement
+import elydabs.query.DeleteBuilder
+import elydabs.query.Dialect
+import elydabs.query.InsertBuilder
+import elydabs.query.SelectBuilder
+import elydabs.query.SelectStatement
+import elydabs.query.UpdateBuilder
+import elydabs.query.buildDelete
+import elydabs.query.buildInsert
+import elydabs.query.buildSelect
+import elydabs.query.buildUpdate
+import elydabs.schema.Column
+import elydabs.schema.SqlType
+import elydabs.schema.Table
+import elydabs.sqlite.SqliteDialect
+import java.nio.file.Path
+import java.sql.Connection
+import java.sql.DriverManager
+import java.sql.PreparedStatement
+import java.sql.Types
+
+class MissingColumnException(message: String) : RuntimeException(message)
+
+class Row internal constructor(private val values: Map<Column<*>, Any?>) {
+    @Suppress("UNCHECKED_CAST")
+    operator fun <T> get(column: Column<T>): T {
+        if (!values.containsKey(column)) {
+            throw MissingColumnException("Column '${column.owner.tableName}.${column.name}' was not selected")
+        }
+        return values[column] as T
+    }
+}
+
+class SpikeQuery<R> internal constructor(
+    private val db: SpikeDatabase,
+    private val statement: SelectStatement,
+    private val mapper: (Row) -> R,
+) {
+    fun compile(): CompiledStatement = db.dialect.compile(statement)
+
+    fun <U> map(transform: (R) -> U): SpikeQuery<U> =
+        SpikeQuery(db, statement) { row -> transform(mapper(row)) }
+
+    fun toList(): List<R> = db.queryRows(statement).map(mapper)
+
+    fun firstOrNull(): R? = db.queryRows(statement.copy(limit = 1)).firstOrNull()?.let(mapper)
+}
+
+class BoundTable<T : Table> internal constructor(
+    private val db: SpikeDatabase,
+    val table: T,
+) {
+    fun createIfAbsent() {
+        db.execute(db.dialect.compile(CreateTableStatement(table, ifNotExists = true)))
+    }
+
+    fun insert(block: InsertBuilder.() -> Unit): Int =
+        db.execute(db.dialect.compile(buildInsert(table, block)))
+
+    fun select(block: SelectBuilder.() -> Unit = {}): SpikeQuery<Row> =
+        SpikeQuery(db, buildSelect(table, block)) { it }
+
+    fun update(block: UpdateBuilder.() -> Unit): Int =
+        db.execute(db.dialect.compile(buildUpdate(table, allowUnfiltered = false, block)))
+
+    fun delete(block: DeleteBuilder.() -> Unit): Int =
+        db.execute(db.dialect.compile(buildDelete(table, allowUnfiltered = false, block)))
+}
+
+// shortcut: single blocking JDBC connection for Phase 0 spike; replace with coroutine writer/reader lanes in Phase 2
+class SpikeDatabase private constructor(
+    private val connection: Connection,
+    val dialect: Dialect,
+) : AutoCloseable {
+
+    fun <T : Table> table(table: T): BoundTable<T> {
+        table.freeze()
+        return BoundTable(this, table)
+    }
+
+    internal fun execute(compiled: CompiledStatement): Int =
+        connection.prepareStatement(compiled.sql).use { ps ->
+            bindAll(ps, compiled.bindings)
+            ps.executeUpdate()
+        }
+
+    internal fun queryRows(statement: SelectStatement): List<Row> {
+        val compiled = dialect.compile(statement)
+        return connection.prepareStatement(compiled.sql).use { ps ->
+            bindAll(ps, compiled.bindings)
+            ps.executeQuery().use { rs ->
+                val rows = mutableListOf<Row>()
+                while (rs.next()) {
+                    val map = LinkedHashMap<Column<*>, Any?>(statement.columns.size)
+                    statement.columns.forEachIndexed { idx, col ->
+                        val raw = rs.getObject(idx + 1)
+                        map[col] = col.type.fromRaw(raw)
+                    }
+                    rows += Row(map)
+                }
+                rows
+            }
+        }
+    }
+
+    private fun bindAll(ps: PreparedStatement, bindings: List<Binding<*>>) {
+        bindings.forEachIndexed { idx, binding ->
+            @Suppress("UNCHECKED_CAST")
+            val raw = (binding.type as SqlType<Any?>).toRaw(binding.value)
+            val paramIndex = idx + 1
+            when (raw) {
+                null -> ps.setNull(paramIndex, Types.NULL)
+                is Int -> ps.setInt(paramIndex, raw)
+                is Long -> ps.setLong(paramIndex, raw)
+                is Double -> ps.setDouble(paramIndex, raw)
+                is String -> ps.setString(paramIndex, raw)
+                is ByteArray -> ps.setBytes(paramIndex, raw)
+                else -> throw IllegalArgumentException("Unsupported bound raw type: ${raw::class.simpleName}")
+            }
+        }
+    }
+
+    override fun close() {
+        connection.close()
+    }
+
+    companion object {
+        fun openSqlite(path: Path): SpikeDatabase {
+            val conn = DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}")
+            conn.createStatement().use { it.execute("PRAGMA foreign_keys = ON") }
+            return SpikeDatabase(conn, SqliteDialect)
+        }
+    }
+}
