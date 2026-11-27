@@ -1,5 +1,7 @@
 package elydabs.schema
 
+import java.math.BigDecimal
+import java.nio.ByteBuffer
 import java.time.Instant
 import java.util.UUID
 
@@ -48,6 +50,30 @@ object InstantSqlType : SqlType<Instant> {
 object BlobSqlType : SqlType<ByteArray> {
     override fun toRaw(value: ByteArray): Any = value
     override fun fromRaw(raw: Any?): ByteArray = raw as ByteArray
+}
+
+object UuidBinarySqlType : SqlType<UUID> {
+    override fun toRaw(value: UUID): Any =
+        ByteBuffer.allocate(16).putLong(value.mostSignificantBits).putLong(value.leastSignificantBits).array()
+
+    override fun fromRaw(raw: Any?): UUID {
+        val bytes = raw as ByteArray
+        require(bytes.size == 16) { "Expected 16-byte binary UUID, got ${bytes.size} bytes" }
+        val buf = ByteBuffer.wrap(bytes)
+        return UUID(buf.long, buf.long)
+    }
+}
+
+object BigDecimalSqlType : SqlType<BigDecimal> {
+    // Stored as canonical TEXT to avoid SQLite REAL floating-point precision loss.
+    override fun toRaw(value: BigDecimal): Any = value.toPlainString()
+    override fun fromRaw(raw: Any?): BigDecimal = BigDecimal(raw as String)
+}
+
+object NullSqlType : SqlType<Nothing?> {
+    override val nullable: Boolean get() = true
+    override fun toRaw(value: Nothing?): Any? = null
+    override fun fromRaw(raw: Any?): Nothing? = null
 }
 
 class NullableSqlType<T : Any>(val inner: SqlType<T>) : SqlType<T?> {

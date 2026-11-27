@@ -13,17 +13,69 @@ import elydabs.query.buildDelete
 import elydabs.query.buildInsert
 import elydabs.query.buildSelect
 import elydabs.query.buildUpdate
+import elydabs.query.compileRawSql
+import elydabs.schema.BigDecimalSqlType
+import elydabs.schema.BlobSqlType
+import elydabs.schema.BooleanSqlType
 import elydabs.schema.Column
+import elydabs.schema.DoubleSqlType
+import elydabs.schema.InstantSqlType
+import elydabs.schema.IntSqlType
+import elydabs.schema.LongSqlType
 import elydabs.schema.SqlType
+import elydabs.schema.StringSqlType
 import elydabs.schema.Table
+import elydabs.schema.UuidSqlType
 import elydabs.sqlite.SqliteDialect
+import java.math.BigDecimal
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
 import java.sql.Types
+import java.time.Instant
+import java.util.UUID
 
 class MissingColumnException(message: String) : RuntimeException(message)
+
+class RawRow internal constructor(private val values: Map<String, Any?>) {
+    private fun raw(name: String): Any? {
+        if (!values.containsKey(name)) throw MissingColumnException("Column '$name' was not present in result")
+        return values[name]
+    }
+
+    fun int(name: String): Int = IntSqlType.fromRaw(raw(name))
+    fun intOrNull(name: String): Int? = raw(name)?.let(IntSqlType::fromRaw)
+    fun long(name: String): Long = LongSqlType.fromRaw(raw(name))
+    fun longOrNull(name: String): Long? = raw(name)?.let(LongSqlType::fromRaw)
+    fun double(name: String): Double = DoubleSqlType.fromRaw(raw(name))
+    fun doubleOrNull(name: String): Double? = raw(name)?.let(DoubleSqlType::fromRaw)
+    fun boolean(name: String): Boolean = BooleanSqlType.fromRaw(raw(name))
+    fun booleanOrNull(name: String): Boolean? = raw(name)?.let(BooleanSqlType::fromRaw)
+    fun string(name: String): String = StringSqlType().fromRaw(raw(name))
+    fun stringOrNull(name: String): String? = raw(name)?.let(StringSqlType()::fromRaw)
+    fun uuid(name: String): UUID = UuidSqlType.fromRaw(raw(name))
+    fun uuidOrNull(name: String): UUID? = raw(name)?.let(UuidSqlType::fromRaw)
+    fun instant(name: String): Instant = InstantSqlType.fromRaw(raw(name))
+    fun instantOrNull(name: String): Instant? = raw(name)?.let(InstantSqlType::fromRaw)
+    fun blob(name: String): ByteArray = BlobSqlType.fromRaw(raw(name))
+    fun blobOrNull(name: String): ByteArray? = raw(name)?.let(BlobSqlType::fromRaw)
+    fun bigDecimal(name: String): BigDecimal = BigDecimalSqlType.fromRaw(raw(name))
+    fun bigDecimalOrNull(name: String): BigDecimal? = raw(name)?.let(BigDecimalSqlType::fromRaw)
+}
+
+class SpikeRawQuery<R> internal constructor(
+    private val db: SpikeDatabase,
+    private val compiled: CompiledStatement,
+    private val mapper: (RawRow) -> R,
+) {
+    fun <U> map(transform: (R) -> U): SpikeRawQuery<U> =
+        SpikeRawQuery(db, compiled) { row -> transform(mapper(row)) }
+
+    fun toList(): List<R> = db.queryRawRows(compiled).map(mapper)
+
+    fun firstOrNull(): R? = toList().firstOrNull()
+}
 
 class Row internal constructor(private val values: Map<Column<*>, Any?>) {
     @Suppress("UNCHECKED_CAST")
@@ -82,10 +134,34 @@ class SpikeDatabase private constructor(
         return BoundTable(this, table)
     }
 
+    fun query(sql: String, vararg params: Any?): SpikeRawQuery<RawRow> =
+        SpikeRawQuery(this, compileRawSql(sql, *params)) { it }
+
+    fun execute(sql: String, vararg params: Any?): Int =
+        execute(compileRawSql(sql, *params))
+
     internal fun execute(compiled: CompiledStatement): Int =
         connection.prepareStatement(compiled.sql).use { ps ->
             bindAll(ps, compiled.bindings)
             ps.executeUpdate()
+        }
+
+    internal fun queryRawRows(compiled: CompiledStatement): List<RawRow> =
+        connection.prepareStatement(compiled.sql).use { ps ->
+            bindAll(ps, compiled.bindings)
+            ps.executeQuery().use { rs ->
+                val meta = rs.metaData
+                val colCount = meta.columnCount
+                val rows = mutableListOf<RawRow>()
+                while (rs.next()) {
+                    val map = LinkedHashMap<String, Any?>(colCount)
+                    for (i in 1..colCount) {
+                        map[meta.getColumnLabel(i)] = rs.getObject(i)
+                    }
+                    rows += RawRow(map)
+                }
+                rows
+            }
         }
 
     internal fun queryRows(statement: SelectStatement): List<Row> {
