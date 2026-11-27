@@ -118,7 +118,8 @@ abstract class Table(val tableName: String) {
     protected fun uuidBinary(name: String? = null): ColumnBuilder<UUID> = ColumnBuilder(name, UuidBinarySqlType)
     protected fun instant(name: String? = null): ColumnBuilder<Instant> = ColumnBuilder(name, InstantSqlType)
     protected fun blob(name: String? = null): ColumnBuilder<ByteArray> = ColumnBuilder(name, BlobSqlType)
-    protected fun bigDecimal(name: String? = null): ColumnBuilder<BigDecimal> = ColumnBuilder(name, BigDecimalSqlType)
+    protected fun bigDecimal(scale: Int = 2, name: String? = null): ColumnBuilder<BigDecimal> =
+        ColumnBuilder(name, BigDecimalSqlType(scale))
 
     protected fun <T : Any> ColumnBuilder<T>.nullable(): ColumnBuilder<T?> =
         ColumnBuilder(explicitName, NullableSqlType(type), isPrimaryKey = false, defaultValue = defaultValue, hasDefault = hasDefault)

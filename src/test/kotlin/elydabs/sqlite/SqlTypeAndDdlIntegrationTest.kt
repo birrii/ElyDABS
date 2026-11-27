@@ -2,7 +2,9 @@ package elydabs.sqlite
 
 import elydabs.jdbc.SpikeDatabase
 import elydabs.query.CreateTableStatement
+import elydabs.query.asc
 import elydabs.query.eq
+import elydabs.query.gt
 import elydabs.schema.Table
 import org.junit.jupiter.api.io.TempDir
 import java.math.BigDecimal
@@ -32,12 +34,12 @@ class SqlTypeAndDdlIntegrationTest {
         val ts by instant().nullable()
         val d by double().nullable()
         val raw by blob().nullable()
-        val money by bigDecimal().default(BigDecimal("0.00"))
-        val moneyNull by bigDecimal("money_null").nullable()
+        val money by bigDecimal(scale = 2).default(BigDecimal("0.00"))
+        val moneyNull by bigDecimal(scale = 4, name = "money_null").nullable()
     }
 
     @Test
-    fun `renders CHECK constraints for varchar, defaults with escaping, uuidBinary BLOB, and bigDecimal TEXT`() {
+    fun `renders CHECK constraints for varchar, defaults with escaping, uuidBinary BLOB, and bigDecimal INTEGER`() {
         val sql = SqliteDialect.compile(CreateTableStatement(AllTypes)).sql
         assertEquals(
             """CREATE TABLE IF NOT EXISTS "all_types" (""" +
@@ -54,8 +56,8 @@ class SqlTypeAndDdlIntegrationTest {
                 """"ts" INTEGER, """ +
                 """"d" REAL, """ +
                 """"raw" BLOB, """ +
-                """"money" TEXT NOT NULL DEFAULT '0.00', """ +
-                """"money_null" TEXT, """ +
+                """"money" INTEGER NOT NULL DEFAULT 0, """ +
+                """"money_null" INTEGER, """ +
                 """PRIMARY KEY ("id"))""",
             sql,
         )
@@ -91,7 +93,7 @@ class SqlTypeAndDdlIntegrationTest {
             val maxUuid = UUID(-1L, -1L)
             val preEpoch = Instant.ofEpochMilli(-12_345L)
             val bytes = byteArrayOf(0, 1, 127, -128, -1)
-            val bigMoney = BigDecimal("-99999999999999999999.123456789")
+            val bigMoney = BigDecimal("-9999999999999.12")
 
             tbl.insert {
                 this[AllTypes.id] = 2
@@ -108,7 +110,7 @@ class SqlTypeAndDdlIntegrationTest {
                 this[AllTypes.d] = -1.25e100
                 this[AllTypes.raw] = bytes
                 this[AllTypes.money] = bigMoney
-                this[AllTypes.moneyNull] = BigDecimal("0.00000001")
+                this[AllTypes.moneyNull] = BigDecimal("0.0001")
             }
 
             val row2 = tbl.select { where { AllTypes.id eq 2 } }.firstOrNull()!!
@@ -125,7 +127,25 @@ class SqlTypeAndDdlIntegrationTest {
             assertEquals(-1.25e100, row2[AllTypes.d])
             assertContentEquals(bytes, row2[AllTypes.raw])
             assertEquals(bigMoney, row2[AllTypes.money])
-            assertEquals(BigDecimal("0.00000001"), row2[AllTypes.moneyNull])
+            assertEquals(BigDecimal("0.0001"), row2[AllTypes.moneyNull])
+
+            // Numeric ORDER BY and comparison on fixed-scale BigDecimal (9.50 < 10.00, -2.00 < -1.00)
+            tbl.insert { this[AllTypes.id] = 10; this[AllTypes.money] = BigDecimal("10.00") }
+            tbl.insert { this[AllTypes.id] = 11; this[AllTypes.money] = BigDecimal("9.50") }
+            tbl.insert { this[AllTypes.id] = 12; this[AllTypes.money] = BigDecimal("-2.00") }
+            val ordered = tbl.select {
+                where { AllTypes.money gt BigDecimal("-10.00") }
+                orderBy(AllTypes.money.asc())
+            }.map { it[AllTypes.money] }.toList()
+            assertEquals(
+                listOf(BigDecimal("-2.00"), BigDecimal("0.00"), BigDecimal("9.50"), BigDecimal("10.00")),
+                ordered,
+            )
+
+            // Scale overflow must fail loudly instead of silently rounding
+            assertFailsWith<ArithmeticException> {
+                tbl.insert { this[AllTypes.id] = 13; this[AllTypes.money] = BigDecimal("1.234") }
+            }
 
             // CHECK constraint must reject string longer than varchar(8)
             assertFailsWith<SQLException> {

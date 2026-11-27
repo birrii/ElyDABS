@@ -235,9 +235,9 @@ open class SqliteDialect(
 
     private fun sqliteTypeName(type: SqlType<*>): String = when (type) {
         is NullableSqlType<*> -> sqliteTypeName(type.inner)
-        IntSqlType, LongSqlType, BooleanSqlType, InstantSqlType -> "INTEGER"
+        IntSqlType, LongSqlType, BooleanSqlType, InstantSqlType, is BigDecimalSqlType -> "INTEGER"
         DoubleSqlType -> "REAL"
-        is StringSqlType, UuidSqlType, BigDecimalSqlType -> "TEXT"
+        is StringSqlType, UuidSqlType -> "TEXT"
         BlobSqlType, UuidBinarySqlType -> "BLOB"
         else -> throw SchemaException("Unsupported SqlType for SQLite: ${type::class.simpleName}")
     }

@@ -1,6 +1,5 @@
 package elydabs.query
 
-import elydabs.schema.BigDecimalSqlType
 import elydabs.schema.BlobSqlType
 import elydabs.schema.BooleanSqlType
 import elydabs.schema.DoubleSqlType
@@ -10,7 +9,6 @@ import elydabs.schema.LongSqlType
 import elydabs.schema.NullSqlType
 import elydabs.schema.StringSqlType
 import elydabs.schema.UuidSqlType
-import java.math.BigDecimal
 import java.time.Instant
 import java.util.UUID
 
@@ -26,9 +24,8 @@ fun bindRawParameter(value: Any?): Binding<*> = when (value) {
     is Instant -> Binding(value, InstantSqlType)
     is Double -> Binding(value, DoubleSqlType)
     is ByteArray -> Binding(value, BlobSqlType)
-    is BigDecimal -> Binding(value, BigDecimalSqlType)
     else -> throw UnsupportedParameterTypeException(
-        "Unsupported raw SQL parameter type '${value::class.qualifiedName}'; supported types: Int, Long, Boolean, String, UUID, Instant, Double, ByteArray, BigDecimal, null",
+        "Unsupported raw SQL parameter type '${value::class.qualifiedName}'; supported types: Int, Long, Boolean, String, UUID, Instant, Double, ByteArray, null",
     )
 }
 

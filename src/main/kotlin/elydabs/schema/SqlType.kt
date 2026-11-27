@@ -64,10 +64,14 @@ object UuidBinarySqlType : SqlType<UUID> {
     }
 }
 
-object BigDecimalSqlType : SqlType<BigDecimal> {
-    // Stored as canonical TEXT to avoid SQLite REAL floating-point precision loss.
-    override fun toRaw(value: BigDecimal): Any = value.toPlainString()
-    override fun fromRaw(raw: Any?): BigDecimal = BigDecimal(raw as String)
+class BigDecimalSqlType(val scale: Int) : SqlType<BigDecimal> {
+    init {
+        if (scale < 0) throw SchemaException("BigDecimal scale must be non-negative: $scale")
+    }
+
+    // Stored as scaled 64-bit INTEGER for exact numeric comparisons and ORDER BY in SQLite (ADR-0004).
+    override fun toRaw(value: BigDecimal): Any = value.movePointRight(scale).longValueExact()
+    override fun fromRaw(raw: Any?): BigDecimal = BigDecimal.valueOf((raw as Number).toLong(), scale)
 }
 
 object NullSqlType : SqlType<Nothing?> {

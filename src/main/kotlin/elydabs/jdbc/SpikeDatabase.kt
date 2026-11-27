@@ -60,8 +60,8 @@ class RawRow internal constructor(private val values: Map<String, Any?>) {
     fun instantOrNull(name: String): Instant? = raw(name)?.let(InstantSqlType::fromRaw)
     fun blob(name: String): ByteArray = BlobSqlType.fromRaw(raw(name))
     fun blobOrNull(name: String): ByteArray? = raw(name)?.let(BlobSqlType::fromRaw)
-    fun bigDecimal(name: String): BigDecimal = BigDecimalSqlType.fromRaw(raw(name))
-    fun bigDecimalOrNull(name: String): BigDecimal? = raw(name)?.let(BigDecimalSqlType::fromRaw)
+    fun bigDecimal(name: String, scale: Int = 2): BigDecimal = BigDecimalSqlType(scale).fromRaw(raw(name))
+    fun bigDecimalOrNull(name: String, scale: Int = 2): BigDecimal? = raw(name)?.let(BigDecimalSqlType(scale)::fromRaw)
 }
 
 class SpikeRawQuery<R> internal constructor(

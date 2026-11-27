@@ -31,10 +31,9 @@ class RawSqlContractTest {
         val uuid = UUID.randomUUID()
         val instant = Instant.ofEpochMilli(1_700_000_000_000L)
         val bytes = byteArrayOf(1, 2, 3)
-        val money = BigDecimal("123.45")
 
         val compiled = compileRawSql(
-            "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+            "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?",
             42,
             1000L,
             true,
@@ -43,11 +42,10 @@ class RawSqlContractTest {
             instant,
             3.14,
             bytes,
-            money,
             null,
         )
 
-        assertEquals(10, compiled.bindings.size)
+        assertEquals(9, compiled.bindings.size)
         assertEquals(42, compiled.bindings[0].value)
         assertEquals(1000L, compiled.bindings[1].value)
         assertEquals(true, compiled.bindings[2].value)
@@ -56,12 +54,14 @@ class RawSqlContractTest {
         assertEquals(instant, compiled.bindings[5].value)
         assertEquals(3.14, compiled.bindings[6].value)
         assertContentEquals(bytes, compiled.bindings[7].value as ByteArray)
-        assertEquals(money, compiled.bindings[8].value)
-        assertNull(compiled.bindings[9].value)
+        assertNull(compiled.bindings[8].value)
     }
 
     @Test
-    fun `rejects unsupported parameter types and blank SQL`() {
+    fun `rejects unsupported parameter types including BigDecimal and blank SQL`() {
+        assertFailsWith<UnsupportedParameterTypeException> {
+            compileRawSql("SELECT ?", BigDecimal("12.34"))
+        }
         assertFailsWith<UnsupportedParameterTypeException> {
             compileRawSql("SELECT ?", LocalDate.now())
         }
