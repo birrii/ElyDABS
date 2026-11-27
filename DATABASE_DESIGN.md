@@ -363,11 +363,13 @@ db.transaction {
 }
 ```
 
-Validate amount > 0, sender != receiver, overflow và account existence ở domain layer. Ledger insert phải nằm trong cùng transaction. Không read balance rồi write absolute value ngoài transaction. Atomic conditional update tránh lost update trong use case debit.
+Validate amount > 0, sender != receiver, overflow (`Players.balance lte (Long.MAX_VALUE - amount)`) và account existence ở domain layer. Ledger insert phải nằm trong cùng transaction. Không read balance rồi write absolute value ngoài transaction. Atomic conditional update kèm `Int.requireAffectedRows(n)` (ném `AffectedRowsMismatchException`, gây rollback trong transaction) tránh lost update trong use case debit.
 
-Transaction giữ đúng một connection (writer connection), `autoCommit=false`, commit khi block thành công, rollback khi exception/cancellation trước commit. Restore connection state trước release. Nếu commit báo lỗi hoặc cancellation xảy ra quanh commit, outcome có thể không xác định; không tự retry giao dịch tiền. Dùng transaction ID/idempotency key ở domain khi cần reconciliation.
+`db.transaction { }` giữ đúng một writer connection cấu hình `transaction_mode=IMMEDIATE` (`BEGIN IMMEDIATE`, xem `docs/adr/0007-begin-immediate-sqlite-jdbc.md`), `autoCommit=false`, commit khi block thành công, rollback (bounded `NonCancellable`) khi exception/cancellation trước commit, rồi restore `autoCommit=true` trước khi release writer lane. Nếu `COMMIT` báo lỗi (ví dụ deferred FK với `PRAGMA defer_foreign_keys = ON`) hoặc cancellation xảy ra quanh commit, thư viện ném `CommitOutcomeUncertainException` (nhánh `TransactionFailureException`), rollback mọi transaction còn mở trước khi trả connection về lane, và không tự retry. Dùng transaction ID/idempotency key ở domain khi cần reconciliation.
 
-Transaction context gắn database identity và connection vào `CoroutineContext`. Không dùng ThreadLocal thuần vì coroutine có thể đổi thread. MVP cấm concurrent queries trên cùng transaction connection, kể cả child coroutine; enforce bằng guard hoặc explicit transaction receiver. Nested transaction MVP từ chối; savepoint là feature sau, không giả vờ nested commit độc lập. Gọi `db.transaction` trong một transaction đang chạy của cùng database là lỗi, không phải deadlock chờ Mutex. Cross-database transaction không atomic và phải explicit. Isolation level là capability của driver/dialect; không hứa serializable nếu engine không hỗ trợ.
+`db.readTransaction { }` giữ một reader connection (`PRAGMA query_only = ON`, xem `docs/adr/0008-readonly-readers-and-query-enforcement.md`), ghim WAL read snapshot ngay khi mở (`SELECT 1 FROM sqlite_master LIMIT 1`), và từ chối mọi thao tác ghi bằng `TransactionFailureException`.
+
+Transaction context dùng `CoroutineContext` ngầm theo identity của `Database` (xem `docs/adr/0009-coroutine-context-transactions.md`), không dùng `ThreadLocal`. Concurrent queries từ child coroutine trên cùng transaction bị guard `AtomicBoolean` từ chối ngay bằng `TransactionFailureException`. Nested transaction trên cùng database bị từ chối ngay bằng `TransactionFailureException` (không deadlock chờ Mutex); savepoint là feature sau. Transaction lồng trên một `Database` khác được cho phép nhưng **không atomic xuyên database** (nếu DB ngoài rollback sau khi DB trong đã commit, DB trong vẫn giữ commit). Về isolation: SQLite WAL chỉ cung cấp snapshot isolation cho reader và serialized writer (`BEGIN IMMEDIATE`); ElyDABS không hứa mức serializable hay isolation nào ngoài những gì SQLite thực tế cung cấp.
 
 Ghi quan trọng không nên phụ thuộc vào cancellation của request hay event handler; chạy ở scope có owner rõ (scope của application/plugin) thay vì bọc `NonCancellable` toàn bộ.
 
@@ -521,9 +523,9 @@ Các quyết định này là đề xuất, chưa phải yêu cầu đã đượ
 
 ## 21. Open questions
 
-**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, xem `docs/adr/0001-project-name-and-root-package.md`); SQLite connection strategy (WAL, 1 writer, N reader); raw SQL có trong MVP; nested transaction bị từ chối; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP.
+**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, ADR-0001); SQLite connection strategy (WAL, 1 writer, N reader); `BEGIN IMMEDIATE` qua `transaction_mode=IMMEDIATE` (ADR-0007); reader `PRAGMA query_only=ON` (ADR-0008); `CoroutineContext` ngầm cho transaction (ADR-0009); raw SQL có trong MVP; nested transaction bị từ chối; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP.
 
-**Còn mở:** Kotlin version và context parameters baseline; số reader mặc định và `synchronous` pragma (cần đo); cách bật `BEGIN IMMEDIATE` qua sqlite-jdbc; shading/relocation chi tiết cho Bukkit; supported type precision; Java 21 baseline có phù hợp mọi consumer không (đặc biệt Kord/Ktor); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
+**Còn mở:** Kotlin version và context parameters baseline; số reader mặc định và `synchronous` pragma (cần đo); shading/relocation chi tiết cho Bukkit; supported type precision; Java 21 baseline có phù hợp mọi consumer không (đặc biệt Kord/Ktor); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
 
 ## 22. Definition of success
 
