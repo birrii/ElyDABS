@@ -1,0 +1,9 @@
+.gradle/
+build/
+.kotlin/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+out/
