@@ -213,6 +213,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                             path = config.sqlite.path,
                             enableWal = false, // WAL mode is already enabled on the database file
                             busyTimeout = config.sqlite.busyTimeout,
+                            readOnly = true,
                             initHook = initHook,
                         )
                         opened += reader
@@ -227,6 +228,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                     readerConnections = readers,
                     writeAcquireTimeout = config.execution.writeAcquireTimeout,
                     readAcquireTimeout = config.execution.readAcquireTimeout,
+                    queryTimeout = config.execution.queryTimeout,
                     baseDispatcher = config.execution.dispatcher,
                 )
                 resolvedDialect to execLanes
@@ -293,8 +295,21 @@ class Database internal constructor(val config: DatabaseConfig) {
         return BoundTable(this, table)
     }
 
-    fun query(sql: String, vararg params: Any?): RawQuery<RawRow> =
-        RawQuery(this, compileRawSql(sql, *params)) { it }
+    fun query(sql: String, vararg params: Any?): RawQuery<RawRow> {
+        rejectWriteSqlInQuery(sql)
+        return RawQuery(this, compileRawSql(sql, *params)) { it }
+    }
+
+    private fun rejectWriteSqlInQuery(sql: String) {
+        val leading = sql.trimStart()
+            .replace(LEADING_SQL_COMMENT, "")
+            .trimStart()
+            .takeWhile { it.isLetter() }
+            .uppercase()
+        if (leading in WRITE_KEYWORDS) {
+            throw InvalidQueryException("Write SQL ('$leading') is not allowed in db.query(); use db.execute()")
+        }
+    }
 
     suspend fun execute(sql: String, vararg params: Any?): Int {
         val compiled = compileRawSql(sql, *params)
@@ -376,5 +391,12 @@ class Database internal constructor(val config: DatabaseConfig) {
             throw DatabaseClosedException("Database is not open (state=$cur)")
         }
         return lanes ?: throw DatabaseClosedException("Database is closed")
+    }
+
+    companion object {
+        private val LEADING_SQL_COMMENT = Regex("""^(\s*(--[^\n]*\n|/\*[\s\S]*?\*/))+""")
+        private val WRITE_KEYWORDS = setOf(
+            "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "VACUUM", "REINDEX", "ATTACH", "DETACH",
+        )
     }
 }

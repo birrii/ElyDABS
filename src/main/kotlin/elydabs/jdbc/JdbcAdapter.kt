@@ -5,6 +5,7 @@ import elydabs.query.CompiledStatement
 import elydabs.query.ConnectionFailureException
 import elydabs.query.ConstraintViolationException
 import elydabs.query.DatabaseException
+import elydabs.query.InvalidQueryException
 import elydabs.query.LockTimeoutException
 import elydabs.query.QueryFailureException
 import elydabs.query.RawRow
@@ -21,7 +22,6 @@ import java.sql.Statement
 import java.sql.Types
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.ceil
 import kotlin.time.Duration
 
 /**
@@ -30,13 +30,15 @@ import kotlin.time.Duration
  */
 internal class StatementCancelSlot {
     private val cancelled = AtomicBoolean(false)
+    private val timedOut = AtomicBoolean(false)
     private val stmt = AtomicReference<Statement?>(null)
 
     val isCancelled: Boolean get() = cancelled.get()
+    val isTimedOut: Boolean get() = timedOut.get()
 
     fun attach(statement: Statement): Boolean {
         stmt.set(statement)
-        if (cancelled.get()) {
+        if (cancelled.get() || timedOut.get()) {
             runCatching { statement.cancel() }
             return false
         }
@@ -51,6 +53,11 @@ internal class StatementCancelSlot {
         cancelled.set(true)
         runCatching { stmt.get()?.cancel() }
     }
+
+    fun timeout() {
+        timedOut.set(true)
+        runCatching { stmt.get()?.cancel() }
+    }
 }
 
 internal object JdbcAdapter {
@@ -59,6 +66,7 @@ internal object JdbcAdapter {
         path: Path,
         enableWal: Boolean,
         busyTimeout: Duration,
+        readOnly: Boolean = false,
         initHook: ((Connection) -> Unit)? = null,
     ): Connection {
         val conn = try {
@@ -77,6 +85,9 @@ internal object JdbcAdapter {
                 st.execute("PRAGMA busy_timeout = ${busyTimeout.inWholeMilliseconds}")
                 if (enableWal) {
                     st.execute("PRAGMA journal_mode = WAL")
+                }
+                if (readOnly) {
+                    st.execute("PRAGMA query_only = ON")
                 }
             }
             initHook?.invoke(conn)
@@ -130,7 +141,7 @@ internal object JdbcAdapter {
         if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
         try {
             connection.prepareStatement(compiled.sql, Statement.RETURN_GENERATED_KEYS).use { ps ->
-                configureAndBind(ps, compiled.bindings, queryTimeout)
+                configureAndBind(ps, compiled.bindings)
                 if (cancelSlot != null && !cancelSlot.attach(ps)) {
                     throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
                 }
@@ -144,6 +155,7 @@ internal object JdbcAdapter {
                 }
             }
         } catch (e: SQLException) {
+            if (cancelSlot?.isTimedOut == true) throw QueryFailureException("Query timed out after $queryTimeout", e, e.sqlState, e.errorCode)
             if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled", e)
             throw mapSqlException(e, "executeInsertReturningGeneratedKey")
         }
@@ -200,7 +212,7 @@ internal object JdbcAdapter {
         if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
         try {
             connection.prepareStatement(compiled.sql).use { ps ->
-                configureAndBind(ps, compiled.bindings, queryTimeout)
+                configureAndBind(ps, compiled.bindings)
                 if (cancelSlot != null && !cancelSlot.attach(ps)) {
                     throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
                 }
@@ -211,16 +223,15 @@ internal object JdbcAdapter {
                 }
             }
         } catch (e: SQLException) {
+            if (cancelSlot?.isTimedOut == true) throw QueryFailureException("Query timed out after $queryTimeout", e, e.sqlState, e.errorCode)
             if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled", e)
             throw mapSqlException(e, "query")
         }
     }
 
-    private fun configureAndBind(ps: PreparedStatement, bindings: List<Binding<*>>, queryTimeout: Duration) {
-        if (queryTimeout.isPositive()) {
-            val seconds = ceil(queryTimeout.inWholeMilliseconds / 1000.0).toInt().coerceAtLeast(1)
-            ps.queryTimeout = seconds
-        }
+    private fun configureAndBind(ps: PreparedStatement, bindings: List<Binding<*>>) {
+        // Do not call ps.setQueryTimeout: sqlite-jdbc maps it to PRAGMA busy_timeout (clobbering connection busy_timeout)
+        // and does not interrupt CPU-bound queries; queryTimeout is enforced via StatementCancelSlot -> Statement.cancel().
         bindings.forEachIndexed { idx, binding ->
             @Suppress("UNCHECKED_CAST")
             val raw = (binding.type as SqlType<Any?>).toRaw(binding.value)
@@ -247,6 +258,8 @@ internal object JdbcAdapter {
                 ConstraintViolationException(msg, e, sqlState, e.errorCode)
             baseCode == 5 || baseCode == 6 ->
                 LockTimeoutException(msg, e, sqlState, e.errorCode)
+            baseCode == 8 ->
+                InvalidQueryException("Write operation rejected on read-only connection: $msg")
             else ->
                 QueryFailureException(msg, e, sqlState, e.errorCode)
         }

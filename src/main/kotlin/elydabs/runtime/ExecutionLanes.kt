@@ -4,13 +4,17 @@ import elydabs.jdbc.StatementCancelSlot
 import elydabs.query.LockTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
@@ -26,6 +30,7 @@ internal class ExecutionLanes(
     private val readerConnections: List<Connection>,
     private val writeAcquireTimeout: Duration,
     private val readAcquireTimeout: Duration,
+    private val queryTimeout: Duration,
     baseDispatcher: CoroutineDispatcher,
 ) {
     private val writerMutex = Mutex()
@@ -93,8 +98,22 @@ internal class ExecutionLanes(
             }
         }
         return try {
-            withContext(dispatcher) {
-                block(connection, slot)
+            coroutineScope {
+                val timeoutJob = if (queryTimeout.isPositive()) {
+                    launch(Dispatchers.Default) {
+                        delay(queryTimeout)
+                        slot.timeout()
+                    }
+                } else {
+                    null
+                }
+                try {
+                    withContext(dispatcher) {
+                        block(connection, slot)
+                    }
+                } finally {
+                    timeoutJob?.cancel()
+                }
             }
         } finally {
             cancelHandle.dispose()

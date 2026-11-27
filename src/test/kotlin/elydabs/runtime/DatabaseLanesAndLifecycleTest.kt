@@ -3,7 +3,9 @@ package elydabs.runtime
 import elydabs.query.ConnectionFailureException
 import elydabs.query.ConstraintViolationException
 import elydabs.query.DatabaseClosedException
+import elydabs.query.InvalidQueryException
 import elydabs.query.LockTimeoutException
+import elydabs.query.QueryFailureException
 import elydabs.query.eq
 import elydabs.schema.Table
 import kotlinx.coroutines.CancellationException
@@ -16,8 +18,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.io.TempDir
+import org.sqlite.Function
 import java.nio.file.Path
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -430,45 +434,118 @@ class DatabaseLanesAndLifecycleTest {
     }
 
     @Test
-    fun `cancelling mid-query via Database interrupts SQLite without wrapping CancellationException or leaking reader permit`(@TempDir tempDir: Path) = runTest {
-        withContext(Dispatchers.Default) {
-            val db = database {
-                sqlite(tempDir.resolve("cancel_mid_query.db")) {
-                    wal = true
-                    readers = 2
-                }
-                execution { queryTimeout = 5.seconds }
+    fun `cancelling mid-query via Database interrupts SQLite deterministically without leaking reader permit`(@TempDir tempDir: Path) = runRealTimeTest {
+        val enteredSql = CountDownLatch(1)
+        val db = database {
+            sqlite(tempDir.resolve("cancel_mid_query.db")) {
+                wal = true
+                readers = 2
             }
-            db.open()
-            try {
-                val queryStarted = CompletableDeferred<Unit>()
-                var caught: Throwable? = null
-                val job = launch {
-                    queryStarted.complete(Unit)
-                    try {
-                        db.query(
-                            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT COUNT(*) FROM cnt",
-                        ).toList()
-                    } catch (e: Throwable) {
-                        caught = e
-                        throw e
-                    }
+            execution { queryTimeout = 10.seconds }
+        }
+        db.openInternal { conn ->
+            Function.create(conn, "SIGNAL_ENTERED", object : Function() {
+                override fun xFunc() {
+                    enteredSql.countDown()
+                    result(1)
                 }
-                queryStarted.await()
-                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-                while (db.activeOperations == 0 && System.nanoTime() < deadline) {
-                    Thread.yield()
+            })
+        }
+        try {
+            var caught: Throwable? = null
+            val job = launch {
+                try {
+                    db.query(
+                        "WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_ENTERED() UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT COUNT(*) FROM cnt",
+                    ).toList()
+                } catch (e: Throwable) {
+                    caught = e
+                    throw e
                 }
-                job.cancelAndJoin()
-                assertTrue(caught == null || caught is CancellationException, "Expected CancellationException, got $caught")
+            }
+            // Wait deterministically until SQLite is executing inside sqlite3_step()
+            assertTrue(enteredSql.await(5, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+            assertTrue(caught == null || caught is CancellationException, "Expected CancellationException, got $caught")
 
-                // Reader lane must still have all permits and be fully usable
-                assertEquals(0, db.activeOperations)
-                assertEquals(2, db.availableReaderPermits)
-                assertEquals(1, db.query("SELECT 1 AS n").map { it.int("n") }.singleOrNull())
-            } finally {
-                db.close()
+            assertEquals(0, db.activeOperations)
+            assertEquals(2, db.availableReaderPermits)
+            assertEquals(1, db.query("SELECT 1 AS n").map { it.int("n") }.singleOrNull())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `queryTimeout interrupts CPU-heavy SQLite query with QueryFailureException and releases permit`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("query_timeout.db")) {
+                wal = true
+                readers = 2
             }
+            execution { queryTimeout = 1.seconds }
+        }
+        db.open()
+        try {
+            assertFailsWith<QueryFailureException> {
+                db.query(
+                    "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) SELECT COUNT(*) FROM cnt",
+                ).toList()
+            }
+            assertEquals(0, db.activeOperations)
+            assertEquals(2, db.availableReaderPermits)
+            assertEquals(1, db.query("SELECT 1 AS n").map { it.int("n") }.singleOrNull())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `enforces read-only on reader connections and rejects write SQL in db query`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("readonly.db")) {
+                wal = true
+                readers = 2
+            }
+        }
+        db.open()
+        try {
+            db.table(Items).createIfAbsent()
+
+            // PRAGMA query_only must be 1 on reader connections
+            val queryOnly = db.query("PRAGMA query_only").map { it.int("query_only") }.singleOrNull()
+            assertEquals(1, queryOnly)
+
+            // Write SQL sent to db.query() is rejected with InvalidQueryException
+            assertFailsWith<InvalidQueryException> {
+                db.query("""INSERT INTO "items" ("id", "label") VALUES (?, ?)""", 1, "bad").toList()
+            }
+            assertFailsWith<InvalidQueryException> {
+                db.query("-- comment\nDELETE FROM \"items\"").toList()
+            }
+
+            // Even raw JDBC write directly on a reader connection is rejected by SQLite PRAGMA query_only
+            assertFailsWith<SQLException> {
+                db.runOnReaderForTest { conn, _ ->
+                    conn.createStatement().use { it.executeUpdate("""INSERT INTO "items" ("id", "label") VALUES (2, 'nope')""") }
+                }
+            }
+        } finally {
+            db.close()
+        }
+
+        // Also rejected when wal = false (single connection)
+        val singleDb = database {
+            sqlite(tempDir.resolve("readonly_single.db")) { wal = false }
+        }
+        singleDb.open()
+        try {
+            singleDb.table(Items).createIfAbsent()
+            assertFailsWith<InvalidQueryException> {
+                singleDb.query("""INSERT INTO "items" ("id", "label") VALUES (?, ?)""", 1, "bad").toList()
+            }
+        } finally {
+            singleDb.close()
         }
     }
 }
