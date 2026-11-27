@@ -13,7 +13,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.CoroutineContext
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import java.sql.DriverManager
@@ -362,6 +365,158 @@ class TransactionTest {
         } finally {
             db1.close()
             db2.close()
+        }
+    }
+
+    @Test
+    fun `using retained TransactionContext after transaction or readTransaction exits throws TransactionFailureException and keeps connections clean`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("stale_tx_ctx.db")) {
+                wal = true
+                readers = 2
+            }
+        }
+        db.open()
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+            items.insert { this[Items.id] = 1; this[Items.label] = "seed" }
+
+            val outerScope = this
+
+            suspend fun assertStaleContextRejected(staleCtx: CoroutineContext) {
+                withContext(staleCtx) {
+                    val sErr = assertFailsWith<TransactionFailureException> { items.select().toList() }
+                    assertTrue(sErr.message?.contains("no longer active") == true, "Unexpected message: ${sErr.message}")
+                    val iErr = assertFailsWith<TransactionFailureException> {
+                        items.insert { this[Items.id] = 999; this[Items.label] = "stale" }
+                    }
+                    assertTrue(iErr.message?.contains("no longer active") == true, "Unexpected message: ${iErr.message}")
+                    val qErr = assertFailsWith<TransactionFailureException> {
+                        db.query("""SELECT "id" FROM "items"""").toList()
+                    }
+                    assertTrue(qErr.message?.contains("no longer active") == true, "Unexpected message: ${qErr.message}")
+                    val eErr = assertFailsWith<TransactionFailureException> {
+                        db.execute("""INSERT INTO "items" ("id", "label") VALUES (998, 'stale')""")
+                    }
+                    assertTrue(eErr.message?.contains("no longer active") == true, "Unexpected message: ${eErr.message}")
+                    val txErr = assertFailsWith<TransactionFailureException> {
+                        db.transaction { items.insert { this[Items.id] = 997; this[Items.label] = "stale" } }
+                    }
+                    assertTrue(txErr.message?.contains("no longer active") == true, "Unexpected message: ${txErr.message}")
+                    val rtxErr = assertFailsWith<TransactionFailureException> {
+                        db.readTransaction { items.select().toList() }
+                    }
+                    assertTrue(rtxErr.message?.contains("no longer active") == true, "Unexpected message: ${rtxErr.message}")
+                }
+            }
+
+            // 1. Escaped coroutine launched on outer scope while inside committed db.transaction
+            val txEndedGate = CompletableDeferred<Unit>()
+            val escapedFromCommitStarted = CompletableDeferred<Unit>()
+            lateinit var escapedFromCommitJob: kotlinx.coroutines.Job
+            lateinit var capturedWriteTxCtx: CoroutineContext
+            db.transaction {
+                capturedWriteTxCtx = currentCoroutineContext()[TransactionContext]!!
+                escapedFromCommitJob = outerScope.launch(capturedWriteTxCtx) {
+                    escapedFromCommitStarted.complete(Unit)
+                    txEndedGate.await()
+                    assertFailsWith<TransactionFailureException> {
+                        items.insert { this[Items.id] = 2; this[Items.label] = "escaped-after-commit" }
+                    }
+                }
+                escapedFromCommitStarted.await()
+                items.insert { this[Items.id] = 10; this[Items.label] = "committed" }
+            }
+            txEndedGate.complete(Unit)
+            escapedFromCommitJob.join()
+            assertStaleContextRejected(capturedWriteTxCtx)
+
+            // 2. Retained context after rolled-back db.transaction
+            lateinit var capturedRollbackTxCtx: CoroutineContext
+            assertFailsWith<IllegalStateException> {
+                db.transaction {
+                    capturedRollbackTxCtx = currentCoroutineContext()[TransactionContext]!!
+                    items.insert { this[Items.id] = 11; this[Items.label] = "rolled-back" }
+                    throw IllegalStateException("force rollback")
+                }
+            }
+            assertStaleContextRejected(capturedRollbackTxCtx)
+
+            // 3. Escaped coroutine + retained context after db.readTransaction completes and after error
+            val readEndedGate = CompletableDeferred<Unit>()
+            val escapedFromReadStarted = CompletableDeferred<Unit>()
+            lateinit var escapedFromReadJob: kotlinx.coroutines.Job
+            lateinit var capturedReadTxCtx: CoroutineContext
+            db.readTransaction {
+                capturedReadTxCtx = currentCoroutineContext()[TransactionContext]!!
+                escapedFromReadJob = outerScope.launch(capturedReadTxCtx) {
+                    escapedFromReadStarted.complete(Unit)
+                    readEndedGate.await()
+                    assertFailsWith<TransactionFailureException> {
+                        items.select().toList()
+                    }
+                }
+                escapedFromReadStarted.await()
+                assertEquals(2L, items.select().count())
+            }
+            readEndedGate.complete(Unit)
+            escapedFromReadJob.join()
+            assertStaleContextRejected(capturedReadTxCtx)
+
+            lateinit var capturedFailedReadTxCtx: CoroutineContext
+            assertFailsWith<IllegalStateException> {
+                db.readTransaction {
+                    capturedFailedReadTxCtx = currentCoroutineContext()[TransactionContext]!!
+                    throw IllegalStateException("read tx aborted")
+                }
+            }
+            assertStaleContextRejected(capturedFailedReadTxCtx)
+
+            // 4. Escaped coroutine actively executing inside ActiveTransaction when block exits drains before commit/release
+            val inFlightEntered = CountDownLatch(1)
+            val allowInFlightFinish = CountDownLatch(1)
+            lateinit var inFlightEscaped: kotlinx.coroutines.Job
+            val txCompleted = CompletableDeferred<Unit>()
+            val ownerTx = launch {
+                db.transaction {
+                    val txCtx = currentCoroutineContext()[TransactionContext]!!
+                    inFlightEscaped = outerScope.launch(txCtx) {
+                        db.runOnWriterForTest { conn, _ ->
+                            inFlightEntered.countDown()
+                            assertTrue(allowInFlightFinish.await(5, TimeUnit.SECONDS))
+                            // Must still execute safely inside the transaction before commit/release
+                            conn.createStatement().use { st ->
+                                st.executeUpdate("""INSERT INTO "items" ("id", "label") VALUES (15, 'drained-before-commit')""")
+                            }
+                        }
+                    }
+                    assertTrue(inFlightEntered.await(5, TimeUnit.SECONDS))
+                    // Owner block exits while escaped coroutine is still inside runOnWriterForTest
+                }
+                txCompleted.complete(Unit)
+            }
+            assertTrue(inFlightEntered.await(5, TimeUnit.SECONDS))
+            allowInFlightFinish.countDown()
+            ownerTx.join()
+            txCompleted.await()
+            inFlightEscaped.join()
+            assertEquals("drained-before-commit", items.select { where { Items.id eq 15 } }.singleOrNull()?.get(Items.label))
+
+            // 5. Returned connections remain clean and reusable
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+            assertEquals(2, db.availableReaderPermits)
+            items.insert { this[Items.id] = 20; this[Items.label] = "post-stale-ok" }
+            assertEquals(4L, items.select().count())
+            db.transaction {
+                items.insert { this[Items.id] = 21; this[Items.label] = "post-stale-tx-ok" }
+            }
+            assertEquals("post-stale-tx-ok", db.readTransaction {
+                items.select { where { Items.id eq 21 } }.singleOrNull()?.get(Items.label)
+            })
+        } finally {
+            db.close()
         }
     }
 }

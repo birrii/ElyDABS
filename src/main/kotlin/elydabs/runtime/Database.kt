@@ -298,7 +298,11 @@ class Database internal constructor(val config: DatabaseConfig) {
     suspend fun <R> transaction(block: suspend () -> R): R {
         currentCoroutineContext().ensureActive()
         val existingCtx = currentCoroutineContext()[TransactionContext]
-        if (existingCtx?.get(this) != null) {
+        val existingTx = existingCtx?.get(this)
+        if (existingTx != null) {
+            if (!existingTx.isActive) {
+                throw TransactionFailureException("Transaction is no longer active")
+            }
             throw TransactionFailureException("Nested transactions on the same database are not supported")
         }
         val activeLanes = requireOpenLanes()
@@ -321,7 +325,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                 try {
                     val result = withContext(nextCtx) { block() }
                     currentCoroutineContext().ensureActive()
-                    tx.markInactive()
+                    tx.deactivateAndAwait()
                     activeLanes.runOnWriterLane(conn) { c, _ ->
                         try {
                             c.commit()
@@ -337,8 +341,8 @@ class Database internal constructor(val config: DatabaseConfig) {
                     }
                     result
                 } finally {
-                    tx.markInactive()
                     withContext(NonCancellable) {
+                        tx.deactivateAndAwait()
                         activeLanes.runOnWriterLane(conn) { c, _ ->
                             if (!committed) {
                                 runCatching { c.rollback() }
@@ -358,7 +362,11 @@ class Database internal constructor(val config: DatabaseConfig) {
     suspend fun <R> readTransaction(block: suspend () -> R): R {
         currentCoroutineContext().ensureActive()
         val existingCtx = currentCoroutineContext()[TransactionContext]
-        if (existingCtx?.get(this) != null) {
+        val existingTx = existingCtx?.get(this)
+        if (existingTx != null) {
+            if (!existingTx.isActive) {
+                throw TransactionFailureException("Transaction is no longer active")
+            }
             throw TransactionFailureException("Nested transactions on the same database are not supported")
         }
         val activeLanes = requireOpenLanes()
@@ -386,8 +394,8 @@ class Database internal constructor(val config: DatabaseConfig) {
                 try {
                     withContext(nextCtx) { block() }
                 } finally {
-                    tx.markInactive()
                     withContext(NonCancellable) {
+                        tx.deactivateAndAwait()
                         activeLanes.runOnReaderLane(conn) { c, _ ->
                             runCatching { c.rollback() }
                             runCatching { c.autoCommit = true }
