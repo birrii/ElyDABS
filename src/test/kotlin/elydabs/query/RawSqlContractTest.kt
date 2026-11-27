@@ -1,8 +1,9 @@
 package elydabs.query
 
-import elydabs.jdbc.SpikeDatabase
+import elydabs.runtime.database
 import elydabs.schema.Table
 import elydabs.sqlite.SqliteVersion
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.io.TempDir
 import java.math.BigDecimal
 import java.nio.file.Path
@@ -76,9 +77,10 @@ class RawSqlContractTest {
     }
 
     @Test
-    fun `executes raw SQL query and execute on temp SQLite file and verifies SQLite version`(@TempDir tempDir: Path) {
-        val dbFile = tempDir.resolve("raw.db")
-        SpikeDatabase.openSqlite(dbFile).use { db ->
+    fun `executes raw SQL query and execute on temp SQLite file and verifies SQLite version`(@TempDir tempDir: Path) = runTest {
+        val db = database { sqlite(tempDir.resolve("raw.db")) }
+        db.open()
+        try {
             val versionStr = db.query("SELECT sqlite_version() AS v").map { it.string("v") }.firstOrNull()!!
             val parsed = SqliteVersion.parse(versionStr)
             assertTrue(parsed >= SqliteVersion.RETURNING_MIN, "Expected SQLite >= 3.35.0, got $parsed")
@@ -110,6 +112,8 @@ class RawSqlContractTest {
             assertEquals(750L, row.long("balance"))
             assertEquals(seen, row.instant("last_seen"))
             assertFailsWith<MissingColumnException> { row.string("missing_col") }
+        } finally {
+            db.close()
         }
     }
 }

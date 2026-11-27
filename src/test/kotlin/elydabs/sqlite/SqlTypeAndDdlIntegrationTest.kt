@@ -1,15 +1,16 @@
 package elydabs.sqlite
 
-import elydabs.jdbc.SpikeDatabase
+import elydabs.query.ConstraintViolationException
 import elydabs.query.CreateTableStatement
 import elydabs.query.asc
 import elydabs.query.eq
 import elydabs.query.gt
+import elydabs.runtime.database
 import elydabs.schema.Table
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.io.TempDir
 import java.math.BigDecimal
 import java.nio.file.Path
-import java.sql.SQLException
 import java.time.Instant
 import java.util.UUID
 import kotlin.test.Test
@@ -64,9 +65,10 @@ class SqlTypeAndDdlIntegrationTest {
     }
 
     @Test
-    fun `round-trips all SqlTypes including boundaries, NULLs, defaults, and enforces varchar CHECK on SQLite`(@TempDir tempDir: Path) {
-        val dbFile = tempDir.resolve("types.db")
-        SpikeDatabase.openSqlite(dbFile).use { db ->
+    fun `round-trips all SqlTypes including boundaries, NULLs, defaults, and enforces varchar CHECK on SQLite`(@TempDir tempDir: Path) = runTest {
+        val db = database { sqlite(tempDir.resolve("types.db")) }
+        db.open()
+        try {
             val tbl = db.table(AllTypes)
             tbl.createIfAbsent()
 
@@ -148,18 +150,20 @@ class SqlTypeAndDdlIntegrationTest {
             }
 
             // CHECK constraint must reject string longer than varchar(8)
-            assertFailsWith<SQLException> {
+            assertFailsWith<ConstraintViolationException> {
                 tbl.insert {
                     this[AllTypes.id] = 3
                     this[AllTypes.s] = "123456789"
                 }
             }
-            assertFailsWith<SQLException> {
+            assertFailsWith<ConstraintViolationException> {
                 tbl.insert {
                     this[AllTypes.id] = 4
                     this[AllTypes.sNull] = "123456789"
                 }
             }
+        } finally {
+            db.close()
         }
     }
 }
