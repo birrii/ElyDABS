@@ -413,13 +413,64 @@ class Database internal constructor(val config: DatabaseConfig) {
     }
 
     private fun rejectWriteSqlInQuery(sql: String) {
-        val leading = sql.trimStart()
-            .replace(LEADING_SQL_COMMENT, "")
-            .trimStart()
-            .takeWhile { it.isLetter() }
-            .uppercase()
-        if (leading in WRITE_KEYWORDS) {
-            throw InvalidQueryException("Write SQL ('$leading') is not allowed in db.query(); use db.execute()")
+        var i = 0
+        var parenDepth = 0
+        var firstWord: String? = null
+        val n = sql.length
+        while (i < n) {
+            val ch = sql[i]
+            when {
+                ch.isWhitespace() -> i++
+                ch == '-' && i + 1 < n && sql[i + 1] == '-' -> {
+                    i += 2
+                    while (i < n && sql[i] != '\n') i++
+                }
+                ch == '/' && i + 1 < n && sql[i + 1] == '*' -> {
+                    i += 2
+                    while (i + 1 < n && !(sql[i] == '*' && sql[i + 1] == '/')) i++
+                    i = (i + 2).coerceAtMost(n)
+                }
+                ch == '\'' || ch == '"' || ch == '`' -> {
+                    val quote = ch
+                    i++
+                    while (i < n) {
+                        if (sql[i] == quote) {
+                            i++
+                            if (i < n && sql[i] == quote) i++ else break
+                        } else {
+                            i++
+                        }
+                    }
+                }
+                ch == '[' -> {
+                    i++
+                    while (i < n && sql[i] != ']') i++
+                    if (i < n) i++
+                }
+                ch == '(' -> {
+                    parenDepth++
+                    i++
+                }
+                ch == ')' -> {
+                    if (parenDepth > 0) parenDepth--
+                    i++
+                }
+                ch.isLetter() || ch == '_' -> {
+                    val start = i
+                    while (i < n && (sql[i].isLetterOrDigit() || sql[i] == '_')) i++
+                    val word = sql.substring(start, i).uppercase()
+                    if (firstWord == null) {
+                        firstWord = word
+                        if (word in WRITE_KEYWORDS) {
+                            throw InvalidQueryException("Write SQL ('$word') is not allowed in db.query(); use db.execute()")
+                        }
+                        if (word != "WITH") return
+                    } else if (parenDepth == 0 && word in WRITE_KEYWORDS) {
+                        throw InvalidQueryException("Write SQL ('$word') is not allowed in db.query(); use db.execute()")
+                    }
+                }
+                else -> i++
+            }
         }
     }
 
@@ -508,7 +559,6 @@ class Database internal constructor(val config: DatabaseConfig) {
     }
 
     companion object {
-        private val LEADING_SQL_COMMENT = Regex("""^(\s*(--[^\n]*\n|/\*[\s\S]*?\*/))+""")
         private val WRITE_KEYWORDS = setOf(
             "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "VACUUM", "REINDEX", "ATTACH", "DETACH",
         )

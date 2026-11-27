@@ -34,9 +34,9 @@ internal class ActiveTransaction(
         }
         try {
             return if (isReadOnly) {
-                lanes.runOnReaderLane(connection, block)
+                lanes.runOnReaderLane(connection, enforceReadOnly = !lanes.hasDedicatedReaders, block = block)
             } else {
-                lanes.runOnWriterLane(connection, block)
+                lanes.runOnWriterLane(connection, enforceReadOnly = !isWrite, block = block)
             }
         } finally {
             inUse.set(false)

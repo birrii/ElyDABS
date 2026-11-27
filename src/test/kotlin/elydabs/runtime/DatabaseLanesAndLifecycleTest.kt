@@ -548,4 +548,145 @@ class DatabaseLanesAndLifecycleTest {
             singleDb.close()
         }
     }
+
+    @Test
+    fun `wal=false and transaction db query reject CTE write SQL while allowing valid CTE read and subsequent writes`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("cte_readonly_single.db")) { wal = false }
+        }
+        db.open()
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            // Valid read CTE (including quoted/literal write keyword) must succeed
+            val readCte = db.query("WITH x AS (SELECT 1 AS n, 'INSERT' AS op) SELECT n FROM x").map { it.int("n") }.singleOrNull()
+            assertEquals(1, readCte)
+
+            // Connection-level PRAGMA query_only = ON must be enforced during reads on wal = false single connection
+            val queryOnlyDuringRead = db.query("PRAGMA query_only").map { it.int("query_only") }.singleOrNull()
+            assertEquals(1, queryOnlyDuringRead)
+            val rawReadOnlyErr = assertFailsWith<SQLException> {
+                db.runOnReaderForTest { conn, _ ->
+                    conn.createStatement().use {
+                        it.executeQuery("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (99, 'raw-leak') RETURNING "id"""").close()
+                    }
+                }
+            }
+            assertEquals(8, rawReadOnlyErr.errorCode and 0xFF)
+
+            // CTE-wrapped INSERT / INSERT RETURNING / UPDATE / DELETE via db.query must be rejected when wal = false
+            assertFailsWith<InvalidQueryException> {
+                db.query("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (1, 'leaked-insert')""").toList()
+            }
+            assertFailsWith<InvalidQueryException> {
+                db.query("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (2, 'leaked-returning') RETURNING "id"""").toList()
+            }
+            assertEquals(0L, items.select().count())
+
+            // Seed one row via legitimate write, then verify CTE UPDATE and CTE DELETE via db.query are rejected
+            items.insert { this[Items.id] = 10; this[Items.label] = "keep" }
+            assertFailsWith<InvalidQueryException> {
+                db.query("""WITH x AS (SELECT 1) UPDATE "items" SET "label" = 'mutated' WHERE "id" = 10""").toList()
+            }
+            assertFailsWith<InvalidQueryException> {
+                db.query("""WITH x AS (SELECT 1) UPDATE "items" SET "label" = 'mutated' WHERE "id" = 10 RETURNING "id"""").toList()
+            }
+            assertFailsWith<InvalidQueryException> {
+                db.query("""WITH x AS (SELECT 1) DELETE FROM "items" WHERE "id" = 10""").toList()
+            }
+            assertFailsWith<InvalidQueryException> {
+                db.query("""WITH x AS (SELECT 1) DELETE FROM "items" WHERE "id" = 10 RETURNING "id"""").toList()
+            }
+            assertEquals("keep", items.select { where { Items.id eq 10 } }.singleOrNull()?.get(Items.label))
+
+            // Inside readTransaction with wal = false, CTE write via db.query and raw reader access must both be rejected
+            db.readTransaction {
+                assertEquals(1, db.query("WITH x AS (SELECT 1 AS n) SELECT n FROM x").map { it.int("n") }.singleOrNull())
+                assertEquals(1, db.query("PRAGMA query_only").map { it.int("query_only") }.singleOrNull())
+                assertFailsWith<InvalidQueryException> {
+                    db.query("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (11, 'leaked-read-tx') RETURNING "id"""").toList()
+                }
+                val readTxRawErr = assertFailsWith<SQLException> {
+                    db.runOnReaderForTest { conn, _ ->
+                        conn.createStatement().use {
+                            it.executeQuery("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (11, 'raw-read-tx') RETURNING "id"""").close()
+                        }
+                    }
+                }
+                assertEquals(8, readTxRawErr.errorCode and 0xFF)
+            }
+            assertEquals(1L, items.select().count())
+
+            // Inside write transaction, db.query with CTE write and raw reader access are rejected, while subsequent real write in same tx succeeds
+            db.transaction {
+                assertEquals(1, db.query("WITH x AS (SELECT 1 AS n) SELECT n FROM x").map { it.int("n") }.singleOrNull())
+                assertEquals(1, db.query("PRAGMA query_only").map { it.int("query_only") }.singleOrNull())
+                assertFailsWith<InvalidQueryException> {
+                    db.query("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (12, 'leaked-tx') RETURNING "id"""").toList()
+                }
+                val txRawErr = assertFailsWith<SQLException> {
+                    db.runOnReaderForTest { conn, _ ->
+                        conn.createStatement().use {
+                            it.executeQuery("""WITH x AS (SELECT 1) INSERT INTO "items" ("id", "label") VALUES (12, 'raw-tx') RETURNING "id"""").close()
+                        }
+                    }
+                }
+                assertEquals(8, txRawErr.errorCode and 0xFF)
+                items.insert { this[Items.id] = 13; this[Items.label] = "tx-write-ok" }
+            }
+            assertEquals(null, items.select { where { Items.id eq 12 } }.singleOrNull())
+            assertEquals("tx-write-ok", items.select { where { Items.id eq 13 } }.singleOrNull()?.get(Items.label))
+
+            // Subsequent autocommit write after rejections must succeed
+            items.insert { this[Items.id] = 14; this[Items.label] = "post-reject-ok" }
+            assertEquals("post-reject-ok", items.select { where { Items.id eq 14 } }.singleOrNull()?.get(Items.label))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `wal=false restores PRAGMA query_only=OFF after mid-query cancellation so subsequent writes succeed`(@TempDir tempDir: Path) = runRealTimeTest {
+        val enteredSql = CountDownLatch(1)
+        val db = database {
+            sqlite(tempDir.resolve("wal_false_cancel.db")) { wal = false }
+            execution { queryTimeout = 10.seconds }
+        }
+        db.openInternal { conn ->
+            Function.create(conn, "SIGNAL_ENTERED_SINGLE", object : Function() {
+                override fun xFunc() {
+                    enteredSql.countDown()
+                    result(1)
+                }
+            })
+        }
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            var caught: Throwable? = null
+            val job = launch {
+                try {
+                    db.query(
+                        "WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_ENTERED_SINGLE() UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT COUNT(*) FROM cnt",
+                    ).toList()
+                } catch (e: Throwable) {
+                    caught = e
+                    throw e
+                }
+            }
+            assertTrue(enteredSql.await(5, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+            assertTrue(caught == null || caught is CancellationException, "Expected CancellationException, got $caught")
+
+            // PRAGMA query_only must be restored to 0 on the single connection so writes succeed
+            items.insert { this[Items.id] = 1; this[Items.label] = "after-cancel-ok" }
+            assertEquals("after-cancel-ok", items.select { where { Items.id eq 1 } }.singleOrNull()?.get(Items.label))
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+        } finally {
+            db.close()
+        }
+    }
 }

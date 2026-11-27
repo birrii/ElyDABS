@@ -47,9 +47,10 @@ internal class ExecutionLanes(
     val isWriterLocked: Boolean get() = writerMutex.isLocked
     val availableReaderPermits: Int get() = readerSemaphore?.availablePermits ?: 0
     val totalConnections: Int get() = 1 + readerConnections.size
+    val hasDedicatedReaders: Boolean get() = readerDispatcher != null
 
     suspend fun <R> withWriter(block: (Connection, StatementCancelSlot) -> R): R =
-        withWriterConnection { conn -> runOnLane(writerDispatcher, conn, block) }
+        withWriterConnection { conn -> runOnLane(writerDispatcher, conn, enforceReadOnly = false, block = block) }
 
     suspend fun <R> withWriterConnection(block: suspend (Connection) -> R): R {
         currentCoroutineContext().ensureActive()
@@ -69,7 +70,7 @@ internal class ExecutionLanes(
     suspend fun <R> withReader(block: (Connection, StatementCancelSlot) -> R): R =
         withReaderConnection { conn ->
             val disp = readerDispatcher ?: writerDispatcher
-            runOnLane(disp, conn, block)
+            runOnLane(disp, conn, enforceReadOnly = (readerDispatcher == null), block = block)
         }
 
     suspend fun <R> withReaderConnection(block: suspend (Connection) -> R): R {
@@ -93,15 +94,22 @@ internal class ExecutionLanes(
         }
     }
 
-    suspend fun <R> runOnWriterLane(connection: Connection, block: (Connection, StatementCancelSlot) -> R): R =
-        runOnLane(writerDispatcher, connection, block)
+    suspend fun <R> runOnWriterLane(
+        connection: Connection,
+        enforceReadOnly: Boolean = false,
+        block: (Connection, StatementCancelSlot) -> R,
+    ): R = runOnLane(writerDispatcher, connection, enforceReadOnly = enforceReadOnly, block = block)
 
-    suspend fun <R> runOnReaderLane(connection: Connection, block: (Connection, StatementCancelSlot) -> R): R =
-        runOnLane(readerDispatcher ?: writerDispatcher, connection, block)
+    suspend fun <R> runOnReaderLane(
+        connection: Connection,
+        enforceReadOnly: Boolean = false,
+        block: (Connection, StatementCancelSlot) -> R,
+    ): R = runOnLane(readerDispatcher ?: writerDispatcher, connection, enforceReadOnly = enforceReadOnly, block = block)
 
     private suspend fun <R> runOnLane(
         dispatcher: CoroutineDispatcher,
         connection: Connection,
+        enforceReadOnly: Boolean = false,
         block: (Connection, StatementCancelSlot) -> R,
     ): R {
         val slot = StatementCancelSlot()
@@ -111,6 +119,7 @@ internal class ExecutionLanes(
                 slot.cancel()
             }
         }
+        var queryOnlyEnabled = false
         return try {
             coroutineScope {
                 val timeoutJob = if (queryTimeout.isPositive()) {
@@ -123,6 +132,12 @@ internal class ExecutionLanes(
                 }
                 try {
                     withContext(dispatcher) {
+                        if (enforceReadOnly) {
+                            connection.createStatement().use { st ->
+                                st.execute("PRAGMA query_only = ON")
+                            }
+                            queryOnlyEnabled = true
+                        }
                         block(connection, slot)
                     }
                 } finally {
@@ -132,6 +147,15 @@ internal class ExecutionLanes(
         } finally {
             cancelHandle.dispose()
             activeSlots.remove(slot)
+            if (queryOnlyEnabled) {
+                withContext(NonCancellable + dispatcher) {
+                    runCatching {
+                        connection.createStatement().use { st ->
+                            st.execute("PRAGMA query_only = OFF")
+                        }
+                    }
+                }
+            }
         }
     }
 

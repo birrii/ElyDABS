@@ -119,4 +119,45 @@ class SqliteDriverExperimentsTest {
             }
         }
     }
+
+    @Test
+    fun `experiment - PRAGMA query_only ON and OFF work inside BEGIN IMMEDIATE transaction`(@TempDir tempDir: Path) {
+        val dbFile = tempDir.resolve("query_only_in_immediate.db").toAbsolutePath()
+        val props = Properties().apply {
+            setProperty("transaction_mode", "IMMEDIATE")
+        }
+        DriverManager.getConnection("jdbc:sqlite:$dbFile", props).use { conn ->
+            conn.createStatement().use { it.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)") }
+
+            conn.autoCommit = false
+            // Triggers BEGIN IMMEDIATE via transaction_mode=IMMEDIATE
+            conn.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (1, 'before')") }
+
+            // Enable PRAGMA query_only = ON inside the active BEGIN IMMEDIATE transaction
+            conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
+            var readOnlyErr: SQLException? = null
+            try {
+                conn.createStatement().use { st ->
+                    st.executeQuery("WITH x AS (SELECT 1) INSERT INTO t VALUES (2, 'leaked') RETURNING id").close()
+                }
+            } catch (e: SQLException) {
+                readOnlyErr = e
+            }
+            assertNotNull(readOnlyErr, "Expected SQLITE_READONLY inside BEGIN IMMEDIATE when PRAGMA query_only = ON")
+            assertEquals(8, readOnlyErr.errorCode and 0xFF, "Expected SQLITE_READONLY (8), got ${readOnlyErr.errorCode}")
+
+            // Restore PRAGMA query_only = OFF inside the same transaction and continue writing + COMMIT
+            conn.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+            conn.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (3, 'after')") }
+            conn.commit()
+            conn.autoCommit = true
+
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT COUNT(*) FROM t").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(2, rs.getInt(1))
+                }
+            }
+        }
+    }
 }
