@@ -17,8 +17,8 @@
 | Phase 6 — Custom `SqlType`, Pagination, Aggregation, 2-table Join, `asFlow`, Drift check | P1 | `PENDING` | Chưa thực hiện. |
 | Phase 4 (P2) — Kord bot example | P2 | `PENDING` | Chưa thực hiện. |
 
-- **Trạng thái branch `main`:** Xanh (`.\gradlew.bat test` pass 67/67 tests).
-- **Số commit đã tạo ở Bước 0 (trước commit này):** 4 commits trên `main` kể từ `40c9168` (cộng commit khởi tạo `docs/REPORT.md` này).
+- **Trạng thái branch `main`:** Xanh (`.\gradlew.bat test` pass 69/69 tests).
+- **Số commit đã tạo ở Bước 0:** 9 commits trên `main` kể từ `40c9168` (bao gồm commit cập nhật `docs/REPORT.md` này).
 - **Số commit đã push trong đợt này:** `0` (chỉ push ở cuối Phase 4, Phase 5, Phase 6 và cuối cùng theo R2).
 
 ---
@@ -32,7 +32,11 @@
 | `f3ce3dd` | `Add ADR-0010 for single-connection query_only enforcement` | Bước 0 (M0) |
 | `f9bcb45` | `Harden stale TransactionContext guard and add tests` | Bước 0 (M0) |
 | `ce06a6f` | `Update DATABASE_DESIGN.md for Step 0 read-only and context guards` | Bước 0 (M0) |
-| *(HEAD khi commit báo cáo này)* | `Initialize docs/REPORT.md after Step 0` | Bước 0 (M0) |
+| `73ea653` | `Initialize docs/REPORT.md after Step 0` | Bước 0 (M0) |
+| `8abf8a5` | `Reject mutating PRAGMAs and allow REPLACE() in db.query` | Bước 0 (M0 — Challenger fixes) |
+| `10c5be3` | `Update ADR-0010 for mutating PRAGMA and REPLACE() rules` | Bước 0 (M0 — Challenger fixes) |
+| `089b159` | `Update DATABASE_DESIGN.md for PRAGMA and REPLACE() guards` | Bước 0 (M0 — Challenger fixes) |
+| *(HEAD khi commit cập nhật này)* | `Update docs/REPORT.md for Step 0 Challenger fixes` | Bước 0 (M0 — Challenger fixes) |
 
 ---
 
@@ -42,25 +46,27 @@
 - Tái hiện lỗi trước sửa (Issue A): `.\gradlew.bat test --tests "elydabs.runtime.DatabaseLanesAndLifecycleTest"` -> **FAILED** (13 tests, 1 failed: `QueryFailureException: Query does not return results` do `WITH ... INSERT` lọt qua `rejectWriteSqlInQuery`).
 - Kiểm chứng sau sửa Issue A + thí nghiệm `BEGIN IMMEDIATE`: `.\gradlew.bat test --tests "elydabs.runtime.DatabaseLanesAndLifecycleTest" --tests "elydabs.jdbc.SqliteDriverExperimentsTest"` -> **BUILD SUCCESSFUL** (17/17 tests passed).
 - Kiểm chứng sau sửa Issue B: `.\gradlew.bat test --tests "elydabs.runtime.TransactionTest" --tests "elydabs.runtime.DatabaseLanesAndLifecycleTest"` -> **BUILD SUCCESSFUL** (21/21 tests passed).
+- Kiểm chứng `clean check` vòng 1 (`reviewer_m0`): `.\gradlew.bat clean check --console=plain` -> **BUILD SUCCESSFUL in 49s** (67/67 tests passed).
+- Kiểm chứng sau sửa Challenger findings (M0 vòng 2): `.\gradlew.bat test --tests "elydabs.runtime.DatabaseLanesAndLifecycleTest"` -> **BUILD SUCCESSFUL in 32s** (16/16 tests passed).
 
 ### Kết quả toàn bộ suite ở cuối Bước 0 (`.\gradlew.bat test`)
-- **Tổng kết:** `BUILD SUCCESSFUL in 28s` — **67 tests**, **13 test classes**, **0 failures**, **0 errors**, **0 skipped**.
+- **Tổng kết:** `BUILD SUCCESSFUL in 31s` — **69 tests**, **13 test classes**, **0 failures**, **0 errors**, **0 skipped**.
 
 | Test Class | Tests | Failures | Errors | Skipped | Time (s) |
 |---|---:|---:|---:|---:|---:|
-| `elydabs.jdbc.SqliteDriverExperimentsTest` | 3 | 0 | 0 | 0 | 0.469 |
-| `elydabs.query.CompileTimeNegativeTest` | 6 | 0 | 0 | 0 | 5.194 |
-| `elydabs.query.OwnershipValidationTest` | 3 | 0 | 0 | 0 | 0.026 |
-| `elydabs.query.QueryAstAndBuilderTest` | 7 | 0 | 0 | 0 | 0.012 |
-| `elydabs.query.RawSqlContractTest` | 3 | 0 | 0 | 0 | 0.125 |
-| `elydabs.runtime.DatabaseLanesAndLifecycleTest` | 14 | 0 | 0 | 0 | 14.461 |
-| `elydabs.runtime.EconomyTransactionTest` | 2 | 0 | 0 | 0 | 0.503 |
-| `elydabs.runtime.SqliteRuntimeIntegrationTest` | 2 | 0 | 0 | 0 | 0.085 |
-| `elydabs.runtime.TransactionTest` | 7 | 0 | 0 | 0 | 0.578 |
-| `elydabs.schema.SchemaTest` | 8 | 0 | 0 | 0 | 0.009 |
+| `elydabs.jdbc.SqliteDriverExperimentsTest` | 3 | 0 | 0 | 0 | 0.536 |
+| `elydabs.query.CompileTimeNegativeTest` | 6 | 0 | 0 | 0 | 5.502 |
+| `elydabs.query.OwnershipValidationTest` | 3 | 0 | 0 | 0 | 0.033 |
+| `elydabs.query.QueryAstAndBuilderTest` | 7 | 0 | 0 | 0 | 0.020 |
+| `elydabs.query.RawSqlContractTest` | 3 | 0 | 0 | 0 | 0.238 |
+| `elydabs.runtime.DatabaseLanesAndLifecycleTest` | 16 | 0 | 0 | 0 | 15.486 |
+| `elydabs.runtime.EconomyTransactionTest` | 2 | 0 | 0 | 0 | 1.247 |
+| `elydabs.runtime.SqliteRuntimeIntegrationTest` | 2 | 0 | 0 | 0 | 0.077 |
+| `elydabs.runtime.TransactionTest` | 7 | 0 | 0 | 0 | 1.180 |
+| `elydabs.schema.SchemaTest` | 8 | 0 | 0 | 0 | 0.013 |
 | `elydabs.sqlite.MvpStatementsAndCapabilitiesTest` | 5 | 0 | 0 | 0 | 0.005 |
-| `elydabs.sqlite.SqliteDialectTest` | 5 | 0 | 0 | 0 | 0.005 |
-| `elydabs.sqlite.SqlTypeAndDdlIntegrationTest` | 2 | 0 | 0 | 0 | 0.051 |
+| `elydabs.sqlite.SqliteDialectTest` | 5 | 0 | 0 | 0 | 0.004 |
+| `elydabs.sqlite.SqlTypeAndDdlIntegrationTest` | 2 | 0 | 0 | 0 | 0.045 |
 
 - **Chưa chạy ở Bước 0:** `.\gradlew.bat clean check`, chạy lặp 3 lần liên tiếp concurrency test mới (theo R2 áp dụng ở cuối các Phase 4–6), và các example builds (`examples/*` chưa tồn tại).
 - **Lệnh tái hiện:**
@@ -74,7 +80,7 @@
 
 ### Bước 0 (M0) — Dọn nợ Phase 3 (`DONE`)
 - **Việc đã làm:**
-  - **Issue A (`wal = false` + CTE write trong `db.query`):** Bật `PRAGMA query_only = ON` trước mọi thao tác đọc trên connection có quyền ghi (`wal = false` standalone reads, `wal = false` `readTransaction` reads, và reads bên trong `db.transaction`), khôi phục `PRAGMA query_only = OFF` bằng statement mới trong `withContext(NonCancellable + dispatcher)` sau `StatementCancelSlot.detach()`. Kết hợp nâng cấp `Database.rejectWriteSqlInQuery` phân tách token cấp cao (bỏ qua comment, string literal, quoted identifier và phần thân `(...)` của CTE) để từ chối `WITH ... INSERT/UPDATE/DELETE/...` bằng `InvalidQueryException` ngay tại biên API mà không chặn `WITH ... SELECT ...`.
+  - **Issue A (`wal = false` + CTE write & mutating PRAGMA trong `db.query`):** Bật `PRAGMA query_only = ON` trước mọi thao tác đọc trên connection có quyền ghi (`wal = false` standalone reads, `wal = false` `readTransaction` reads, và reads bên trong `db.transaction`), khôi phục `PRAGMA query_only = OFF` bằng statement mới trong `withContext(NonCancellable + dispatcher)` sau `StatementCancelSlot.detach()`. Kết hợp nâng cấp `Database.rejectWriteSqlInQuery` phân tách token cấp cao (bỏ qua comment, string literal, quoted identifier và phần thân `(...)` của CTE) để từ chối `WITH ... INSERT/UPDATE/DELETE/REPLACE INTO/...` bằng `InvalidQueryException` ngay tại biên API mà vẫn cho phép `WITH ... SELECT ...` (kể cả hàm scalar `REPLACE(...)`), đồng thời chỉ cho phép `PRAGMA` đọc/introspection (`validateReadOnlyPragma`) và chặn mọi `PRAGMA` ghi/đột biến (kể cả `EXPLAIN PRAGMA ...`).
   - **Issue B (Stale `TransactionContext` & TOCTOU guard):** Phân biệt trạng thái inactive vs active trong `Database.transaction` / `readTransaction` (ném `TransactionFailureException("Transaction is no longer active")` khi context cũ đã đóng). Chuyển `ActiveTransaction` sang state machine nguyên tử (`IDLE`, `IN_USE`, `CLOSING`, `CLOSED`) kèm `CompletableDeferred` drain trong `deactivateAndAwait()` và kiểm tra lại `State.IN_USE` bên trong lane trước khi chạm `connection`.
 - **File chính đã sửa:**
   - `src/main/kotlin/elydabs/runtime/ExecutionLanes.kt`
@@ -121,6 +127,7 @@
 | `wal = false` và reads trong `db.transaction` / `readTransaction` chặn CTE write, cho phép `WITH ... SELECT ...`, và khôi phục `query_only = OFF` sau rejection hoặc `Statement.cancel()` | `DatabaseLanesAndLifecycleTest` (2 tests mới trên temp-file SQLite, dùng `org.sqlite.Function` latch để cancel giữa chừng) | Mọi CTE write bị từ chối (`InvalidQueryException` tại `db.query`, `SQLITE_READONLY` code `8` tại raw connection); `WITH ... SELECT` và các `insert` sau cancel/rejection đều thành công | **Cao** (deterministic test trên file tạm) |
 | Dùng lại `TransactionContext` sau khi `db.transaction` / `readTransaction` commit hoặc rollback ném `TransactionFailureException("Transaction is no longer active")` và không chạm connection đã trả | `TransactionTest`: `using retained TransactionContext after transaction or readTransaction exits...` với outer `launch` + `CompletableDeferred` + `CountDownLatch` in-flight drain | Toàn bộ `select`, `insert`, `query`, `execute`, `transaction`, `readTransaction` với stale context đều ném `TransactionFailureException`; connection trong lane vẫn sạch (`activeOperations == 0`, `availableReaderPermits == 2`) | **Cao** (deterministic concurrency test) |
 | `Statement.cancel()` (`SQLITE_INTERRUPT` = 9) và `transaction_mode=IMMEDIATE` (`SQLITE_BUSY` = 5) | `SqliteDriverExperimentsTest` (Baseline Phase 2/3, chạy lại xanh ở Bước 0) | 3/3 experiment tests pass | **Cao** |
+| `WITH ... SELECT REPLACE(...)` được phép trong `db.query`, còn `WITH ... REPLACE INTO` và mutating `PRAGMA` (`PRAGMA query_only = OFF`, `PRAGMA query_only(0)`, `PRAGMA journal_mode = WAL`, `PRAGMA wal_checkpoint(TRUNCATE)`, `EXPLAIN PRAGMA ...`) bị chặn trước `prepareStatement` trên cả `wal = false` và `wal = true` | `DatabaseLanesAndLifecycleTest` (2 tests mới cho `REPLACE(...)` vs `REPLACE INTO` và mutating/read-only `PRAGMA`) | Tất cả mutating `PRAGMA` và `WITH ... REPLACE INTO` ném `InvalidQueryException`; `PRAGMA query_only` giữ nguyên `1` trên WAL reader (`SQLITE_READONLY` code `8` cho raw write); `journal_mode` không đổi; `PRAGMA query_only`, `PRAGMA table_info("items")` và `WITH ... SELECT REPLACE(...)` thành công | **Cao** (deterministic test trên file tạm) |
 
 ### Các điểm chưa kiểm chứng (sẽ kiểm chứng ở các phase sau)
 - Paper server có bundle `sqlite-jdbc` hay không và cấu hình Shadow relocation cho Bukkit/Paper (Phase 4).
@@ -136,9 +143,10 @@
 - **Lỗi thật đã bắt được ở Bước 0:**
   1. **Bypass `db.query` bằng CTE (`WITH ... INSERT/UPDATE/DELETE`):** `rejectWriteSqlInQuery` cũ chỉ đọc keyword đầu (`WITH`) nên lọt qua biên API. Trên `wal = false`, `ExecutionLanes.withReaderConnection` dùng chung `writerConnection` không bật `PRAGMA query_only = ON`, nên `WITH ... RETURNING` có thể ghi dữ liệu thật; còn không có `RETURNING` thì `JDBC3PreparedStatement.executeQuery()` ném `QueryFailureException` (`code=0`) thay vì `InvalidQueryException`. Đã sửa bằng cả hai lớp (`ExecutionLanes` + token scanner ở `Database.rejectWriteSqlInQuery`).
   2. **Thông báo sai & cửa sổ TOCTOU trong `TransactionContext`:** Gọi `db.transaction`/`readTransaction` trên stale `TransactionContext` trước đây báo nhầm `"Nested transactions..."` thay vì `"Transaction is no longer active"`, và `ActiveTransaction` thiếu drain đồng bộ giữa `execute()` với `markInactive()`/`commit()`/`rollback()`. Đã sửa bằng state machine `IDLE/IN_USE/CLOSING/CLOSED` + `deactivateAndAwait()`.
-- **Điểm flaky quan sát:** Không có test flaky trong 67 tests hiện tại (toàn bộ concurrency tests dùng latch/`CompletableDeferred`/`org.sqlite.Function`, không dùng `sleep`).
+  3. **[Challenger M0] False positive với hàm scalar `REPLACE(...)` trong CTE (`Database.kt:476, 571`):** `WRITE_KEYWORDS` chứa `"REPLACE"` nên `WITH x AS (SELECT 'abc' AS s) SELECT REPLACE(s, 'a', 'z') AS r FROM x` bị từ chối nhầm bằng `InvalidQueryException` vì `REPLACE` đứng ở `parenDepth == 0` trước dấu `(`. Đã sửa: cho phép `REPLACE` sau `WITH` khi token tiếp theo (sau khoảng trắng/comment) là `(`, trong khi vẫn từ chối `REPLACE INTO ...` và `WITH ... REPLACE INTO ...`.
+  4. **[Challenger M0] Bypass read-only bằng mutating `PRAGMA` trong `db.query` (`Database.kt:475`, `ExecutionLanes.kt:73`):** `rejectWriteSqlInQuery` trước đây thoát sớm khi `firstWord == "PRAGMA"`, khiến `db.query("PRAGMA query_only = OFF")` (trên `wal = true`) đổi `query_only = 0` ngay trong `prepareStatement` và làm pooled WAL reader mất bảo vệ read-only, còn trên `wal = false` thì `db.query("PRAGMA journal_mode = WAL")` và `PRAGMA wal_checkpoint(TRUNCATE)` thực thi thành công dù `query_only = ON`. Đã sửa bằng `validateReadOnlyPragma`: chỉ cho phép `PRAGMA [schema.]<name>` không có `=`/argument (loại trừ action pragmas `wal_checkpoint`, `incremental_vacuum`, `optimize`, `shrink_memory`) hoặc `PRAGMA [schema.]<name>(...)` thuộc allowlist introspection (`table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`, `index_xinfo`, `foreign_key_list`, `foreign_key_check`, `integrity_check`, `quick_check`) không có `=`, đồng thời kiểm tra cả `EXPLAIN [QUERY PLAN] PRAGMA ...`.
+- **Điểm flaky quan sát:** Không có test flaky trong 69 tests hiện tại (toàn bộ concurrency tests dùng latch/`CompletableDeferred`/`org.sqlite.Function`, không dùng `sleep`).
 - **Điểm không chắc & rủi ro còn lại:**
-  - Nếu một câu lệnh `db.query("PRAGMA query_only = OFF")` được gọi thủ công trên **WAL reader connection** (`wal = true`), SQLite cho phép đổi `query_only` trên chính connection đó nếu `PRAGMA` không bị chặn riêng; hiện `PRAGMA` đọc (`PRAGMA query_only`) vẫn được phép cho test/introspection, nên giả định caller không cố tình gửi mutating `PRAGMA` qua `db.query`.
   - Trong `ActiveTransaction.deactivateAndAwait()`, nếu một coroutine thoát ra ngoài phạm vi (`outerScope.launch`) đang kẹt trong một statement chưa timeout đúng lúc `db.transaction` thoát, `deactivateAndAwait()` sẽ chờ operation đó unwind (bị chặn trên bởi `queryTimeout` mặc định 30s hoặc `closeTimeout`) để bảo vệ tính toàn vẹn connection thay vì trả connection còn đang chạy về lane.
 
 ---
@@ -458,12 +466,12 @@ internal class TransactionContext(
 |---|---:|---:|---:|---:|
 | `elydabs.jdbc` | 1 | 272 | 1 | 163 |
 | `elydabs.query` | 5 | 583 | 4 | 495 |
-| `elydabs.runtime` | 4 | 941 | 5 | 1,588 |
+| `elydabs.runtime` | 4 | 1,136 | 5 | 1,695 |
 | `elydabs.schema` | 2 | 224 | 1 | 129 |
 | `elydabs.sqlite` | 1 | 259 | 3 | 519 |
-| **Tổng** | **13** | **2,279** | **14** | **2,894** |
+| **Tổng** | **13** | **2,474** | **14** | **3,001** |
 
-- **Tổng số test:** 67 tests qua 13 test classes (0 failures, 0 skipped).
+- **Tổng số test:** 69 tests qua 13 test classes (0 failures, 0 skipped).
 - **Dependency & version đang pin (`gradle/libs.versions.toml`):**
   - Gradle Wrapper: `9.7.0` (`gradle/wrapper/gradle-wrapper.properties`)
   - Java toolchain: `21` (`build.gradle.kts`)
@@ -493,7 +501,7 @@ internal class TransactionContext(
 1. `src/main/kotlin/elydabs/runtime/ExecutionLanes.kt` (`runOnLane`, lines 109–160) — Nơi gắn `StatementCancelSlot`, timeout watcher, và bật/tắt `PRAGMA query_only` trong `NonCancellable`.
 2. `src/main/kotlin/elydabs/runtime/TransactionContext.kt` (`ActiveTransaction`, lines 11–93) — State machine `IDLE/IN_USE/CLOSING/CLOSED` chặn race giữa escaped coroutine và commit/rollback/release.
 3. `src/main/kotlin/elydabs/runtime/Database.kt` (`transaction` & `readTransaction`, lines 298–410) — Vòng đời transaction, `deactivateAndAwait()`, `CommitOutcomeUncertainException`, và kiểm tra stale context.
-4. `src/main/kotlin/elydabs/runtime/Database.kt` (`rejectWriteSqlInQuery`, lines 415–468) — Token scanner cấp cao chặn CTE write SQL trong `db.query` mà vẫn giữ `WITH ... SELECT`.
+4. `src/main/kotlin/elydabs/runtime/Database.kt` (`rejectWriteSqlInQuery` & `validateReadOnlyPragma`, lines 423–660) — Token scanner cấp cao chặn CTE write SQL và mutating `PRAGMA` trong `db.query` mà vẫn giữ `WITH ... SELECT` (kể cả `REPLACE(...)`) và read-only/introspection `PRAGMA`.
 5. `src/main/kotlin/elydabs/runtime/Database.kt` (`close` & `runTracked`, lines 254–296, 480–545) — Drain `inFlight` theo `closeTimeout`, `cancelAllActiveStatements()`, và định tuyến transaction vs standalone.
 6. `src/main/kotlin/elydabs/jdbc/JdbcAdapter.kt` (`StatementCancelSlot` & `withPreparedStatement`, lines 32–62, 210–235) — Cơ chế interrupt `Statement.cancel()` không race và không dùng `setQueryTimeout`.
 7. `src/main/kotlin/elydabs/jdbc/JdbcAdapter.kt` (`openSqliteConnection` & `mapSqlException`, lines 66–111, 256–271) — Thiết lập `foreign_keys`, `busy_timeout`, `WAL`, `query_only`, `transaction_mode=IMMEDIATE` và ánh xạ mã lỗi SQLite.
