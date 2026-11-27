@@ -1,0 +1,380 @@
+package elydabs.runtime
+
+import elydabs.jdbc.JdbcAdapter
+import elydabs.query.CompiledStatement
+import elydabs.query.CreateTableStatement
+import elydabs.query.DatabaseClosedException
+import elydabs.query.DeleteBuilder
+import elydabs.query.Dialect
+import elydabs.query.DropTableStatement
+import elydabs.query.InsertBuilder
+import elydabs.query.InvalidQueryException
+import elydabs.query.RawRow
+import elydabs.query.Row
+import elydabs.query.SelectBuilder
+import elydabs.query.SelectStatement
+import elydabs.query.TruncateTableStatement
+import elydabs.query.UnsupportedCapabilityException
+import elydabs.query.UpdateBuilder
+import elydabs.query.UpsertBuilder
+import elydabs.query.buildDelete
+import elydabs.query.buildDeleteAll
+import elydabs.query.buildInsert
+import elydabs.query.buildInsertAll
+import elydabs.query.buildInsertOrIgnore
+import elydabs.query.buildSelect
+import elydabs.query.buildUpdate
+import elydabs.query.buildUpdateAll
+import elydabs.query.buildUpsert
+import elydabs.query.compileRawSql
+import elydabs.schema.Column
+import elydabs.schema.Table
+import elydabs.sqlite.SqliteDialect
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.sql.Connection
+import java.sql.Statement
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+
+fun database(block: DatabaseConfigBuilder.() -> Unit): Database =
+    Database(DatabaseConfigBuilder().apply(block).build())
+
+class Query<R> internal constructor(
+    private val db: Database,
+    private val statement: SelectStatement,
+    private val mapper: (Row) -> R,
+) {
+    fun compile(): CompiledStatement = db.dialect.compile(statement)
+
+    fun <U> map(transform: (R) -> U): Query<U> =
+        Query(db, statement) { row -> transform(mapper(row)) }
+
+    suspend fun toList(): List<R> = db.executeSelect(statement).map(mapper)
+
+    suspend fun firstOrNull(): R? = db.executeSelect(statement.copy(limit = 1)).firstOrNull()?.let(mapper)
+
+    suspend fun singleOrNull(): R? {
+        val rows = db.executeSelect(statement.copy(limit = 2))
+        if (rows.size > 1) {
+            throw InvalidQueryException("Expected at most 1 row from '${statement.table.tableName}', got more than 1")
+        }
+        return rows.firstOrNull()?.let(mapper)
+    }
+
+    suspend fun count(): Long {
+        if (statement.limit != null) {
+            throw InvalidQueryException("count() is not supported on a query with limit()")
+        }
+        val compiled = db.dialect.compile(statement.copy(columns = listOf(statement.table.columns.first()), orderBy = emptyList()))
+        val fromIdx = compiled.sql.indexOf(" FROM ")
+        val countSql = "SELECT COUNT(*)${compiled.sql.substring(fromIdx)}"
+        return db.executeRawQuery(CompiledStatement(countSql, compiled.bindings)).single().long("COUNT(*)")
+    }
+
+    suspend fun exists(): Boolean = firstOrNull() != null
+}
+
+class RawQuery<R> internal constructor(
+    private val db: Database,
+    private val compiled: CompiledStatement,
+    private val mapper: (RawRow) -> R,
+) {
+    fun compile(): CompiledStatement = compiled
+
+    fun <U> map(transform: (R) -> U): RawQuery<U> =
+        RawQuery(db, compiled) { row -> transform(mapper(row)) }
+
+    suspend fun toList(): List<R> = db.executeRawQuery(compiled).map(mapper)
+
+    suspend fun firstOrNull(): R? = toList().firstOrNull()
+
+    suspend fun singleOrNull(): R? {
+        val rows = toList()
+        if (rows.size > 1) throw InvalidQueryException("Expected at most 1 row from raw query, got ${rows.size}")
+        return rows.firstOrNull()
+    }
+}
+
+class BoundTable<T : Table> internal constructor(
+    private val db: Database,
+    val table: T,
+) {
+    suspend fun createIfAbsent() {
+        db.executeWriteStatement(CreateTableStatement(table, ifNotExists = true))
+    }
+
+    suspend fun drop(ifExists: Boolean = true) {
+        db.executeWriteStatement(DropTableStatement(table, ifExists = ifExists))
+    }
+
+    suspend fun truncate() {
+        db.executeWriteStatement(TruncateTableStatement(table))
+    }
+
+    suspend fun insert(block: InsertBuilder.() -> Unit): Int =
+        db.executeWriteStatement(buildInsert(table, block))
+
+    suspend fun insertReturning(block: InsertBuilder.() -> Unit): List<Row> {
+        val stmt = buildInsert(table, block)
+        if (stmt.returning.isEmpty()) throw InvalidQueryException("insertReturning requires returning(...) columns")
+        return db.executeWriteReturning(stmt, stmt.returning)
+    }
+
+    suspend fun insertAndGetKey(block: InsertBuilder.() -> Unit): Long? {
+        val stmt = buildInsert(table, block)
+        return db.executeInsertGeneratedKey(stmt)
+    }
+
+    suspend fun insertOrIgnore(block: InsertBuilder.() -> Unit): Int =
+        db.executeWriteStatement(buildInsertOrIgnore(table, block))
+
+    suspend fun upsert(vararg conflictOn: Column<*>, block: UpsertBuilder.() -> Unit): Int =
+        db.executeWriteStatement(buildUpsert(table, *conflictOn, block = block))
+
+    suspend fun upsertReturning(vararg conflictOn: Column<*>, block: UpsertBuilder.() -> Unit): List<Row> {
+        val stmt = buildUpsert(table, *conflictOn, block = block)
+        if (stmt.returning.isEmpty()) throw InvalidQueryException("upsertReturning requires returning(...) columns")
+        return db.executeWriteReturning(stmt, stmt.returning)
+    }
+
+    suspend fun <E> insertAll(items: Iterable<E>, block: InsertBuilder.(E) -> Unit): Int =
+        db.executeWriteStatement(buildInsertAll(table, items, block = block))
+
+    fun select(block: SelectBuilder.() -> Unit = {}): Query<Row> =
+        Query(db, buildSelect(table, block)) { it }
+
+    suspend fun update(block: UpdateBuilder.() -> Unit): Int =
+        db.executeWriteStatement(buildUpdate(table, allowUnfiltered = false, block))
+
+    suspend fun updateAll(block: UpdateBuilder.() -> Unit): Int =
+        db.executeWriteStatement(buildUpdateAll(table, block))
+
+    suspend fun delete(block: DeleteBuilder.() -> Unit): Int =
+        db.executeWriteStatement(buildDelete(table, allowUnfiltered = false, block))
+
+    suspend fun deleteAll(): Int =
+        db.executeWriteStatement(buildDeleteAll(table))
+}
+
+class Database internal constructor(val config: DatabaseConfig) {
+    private val _state = AtomicReference(DatabaseState.NEW)
+    private val inFlight = AtomicInteger(0)
+    private val drained = AtomicReference<CompletableDeferred<Unit>?>(null)
+    private val closeCompletion = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+    @Volatile
+    private var lanes: ExecutionLanes? = null
+
+    @Volatile
+    private var _dialect: Dialect = SqliteDialect
+
+    val state: DatabaseState get() = _state.get()
+    val dialect: Dialect get() = _dialect
+
+    internal val activeOperations: Int get() = inFlight.get()
+    internal val isWriterLocked: Boolean get() = lanes?.isWriterLocked ?: false
+    internal val availableReaderPermits: Int get() = lanes?.availableReaderPermits ?: 0
+    internal val totalConnections: Int get() = lanes?.totalConnections ?: 0
+
+    suspend fun open() = openInternal(initHook = null)
+
+    internal suspend fun openInternal(initHook: ((Connection) -> Unit)? = null) {
+        currentCoroutineContext().ensureActive()
+        if (!_state.compareAndSet(DatabaseState.NEW, DatabaseState.OPENING)) {
+            when (_state.get()) {
+                DatabaseState.CLOSING, DatabaseState.CLOSED ->
+                    throw DatabaseClosedException("Cannot reopen a closed database")
+                else ->
+                    throw IllegalStateException("Database is already ${_state.get()}")
+            }
+        }
+
+        val opened = mutableListOf<Connection>()
+        try {
+            val (dialect, builtLanes) = withContext(config.execution.dispatcher) {
+                val writer = JdbcAdapter.openSqliteConnection(
+                    path = config.sqlite.path,
+                    enableWal = config.sqlite.wal,
+                    busyTimeout = config.sqlite.busyTimeout,
+                    initHook = initHook,
+                )
+                opened += writer
+                val version = JdbcAdapter.readSqliteVersion(writer)
+                val resolvedDialect = SqliteDialect.forVersion(version)
+
+                val readers = if (config.sqlite.wal) {
+                    List(config.sqlite.readers) {
+                        val reader = JdbcAdapter.openSqliteConnection(
+                            path = config.sqlite.path,
+                            enableWal = false, // WAL mode is already enabled on the database file
+                            busyTimeout = config.sqlite.busyTimeout,
+                            initHook = initHook,
+                        )
+                        opened += reader
+                        reader
+                    }
+                } else {
+                    emptyList()
+                }
+
+                val execLanes = ExecutionLanes(
+                    writerConnection = writer,
+                    readerConnections = readers,
+                    writeAcquireTimeout = config.execution.writeAcquireTimeout,
+                    readAcquireTimeout = config.execution.readAcquireTimeout,
+                    baseDispatcher = config.execution.dispatcher,
+                )
+                resolvedDialect to execLanes
+            }
+
+            _dialect = dialect
+            lanes = builtLanes
+            _state.set(DatabaseState.OPEN)
+        } catch (e: Throwable) {
+            withContext(NonCancellable + config.execution.dispatcher) {
+                opened.forEach { runCatching { it.close() } }
+            }
+            _state.set(DatabaseState.CLOSED)
+            throw e
+        }
+    }
+
+    suspend fun close() {
+        while (true) {
+            when (val cur = _state.get()) {
+                DatabaseState.CLOSED -> return
+                DatabaseState.NEW -> {
+                    if (_state.compareAndSet(DatabaseState.NEW, DatabaseState.CLOSED)) return
+                }
+                DatabaseState.CLOSING -> {
+                    closeCompletion.get()?.await()
+                    return
+                }
+                DatabaseState.OPENING -> {
+                    throw IllegalStateException("Cannot close database while open() is still in progress")
+                }
+                DatabaseState.OPEN -> {
+                    val done = CompletableDeferred<Unit>()
+                    closeCompletion.compareAndSet(null, done)
+                    val drainSignal = CompletableDeferred<Unit>()
+                    drained.compareAndSet(null, drainSignal)
+                    if (_state.compareAndSet(DatabaseState.OPEN, DatabaseState.CLOSING)) {
+                        try {
+                            withContext(NonCancellable) {
+                                if (inFlight.get() > 0) {
+                                    val completed = withTimeoutOrNull(config.execution.closeTimeout) {
+                                        drainSignal.await()
+                                    }
+                                    if (completed == null) {
+                                        lanes?.cancelAllActiveStatements()
+                                    }
+                                }
+                                lanes?.closeAllConnections()
+                                lanes = null
+                                _state.set(DatabaseState.CLOSED)
+                            }
+                        } finally {
+                            closeCompletion.get()?.complete(Unit)
+                        }
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    fun <T : Table> table(table: T): BoundTable<T> {
+        table.freeze()
+        return BoundTable(this, table)
+    }
+
+    fun query(sql: String, vararg params: Any?): RawQuery<RawRow> =
+        RawQuery(this, compileRawSql(sql, *params)) { it }
+
+    suspend fun execute(sql: String, vararg params: Any?): Int {
+        val compiled = compileRawSql(sql, *params)
+        return runTracked(isWrite = true) { conn, stmtRef ->
+            JdbcAdapter.executeUpdate(conn, compiled, config.execution.queryTimeout, stmtRef)
+        }
+    }
+
+    internal suspend fun executeWriteStatement(statement: elydabs.query.Statement): Int {
+        val compiled = dialect.compile(statement)
+        return runTracked(isWrite = true) { conn, stmtRef ->
+            JdbcAdapter.executeUpdate(conn, compiled, config.execution.queryTimeout, stmtRef)
+        }
+    }
+
+    internal suspend fun executeWriteReturning(statement: elydabs.query.Statement, columns: List<Column<*>>): List<Row> {
+        val compiled = dialect.compile(statement)
+        return runTracked(isWrite = true) { conn, stmtRef ->
+            JdbcAdapter.executeQueryTyped(conn, compiled, columns, config.execution.queryTimeout, stmtRef)
+        }
+    }
+
+    internal suspend fun executeInsertGeneratedKey(statement: elydabs.query.Statement): Long? {
+        if (!dialect.capabilities.supportsGeneratedKeys) {
+            throw UnsupportedCapabilityException("Dialect does not support generated keys")
+        }
+        val compiled = dialect.compile(statement)
+        return runTracked(isWrite = true) { conn, stmtRef ->
+            JdbcAdapter.executeInsertReturningGeneratedKey(conn, compiled, config.execution.queryTimeout, stmtRef)
+        }
+    }
+
+    internal suspend fun executeSelect(statement: SelectStatement): List<Row> {
+        val compiled = dialect.compile(statement)
+        return runTracked(isWrite = false) { conn, stmtRef ->
+            JdbcAdapter.executeQueryTyped(conn, compiled, statement.columns, config.execution.queryTimeout, stmtRef)
+        }
+    }
+
+    internal suspend fun executeRawQuery(compiled: CompiledStatement): List<RawRow> =
+        runTracked(isWrite = false) { conn, stmtRef ->
+            JdbcAdapter.executeQueryRaw(conn, compiled, config.execution.queryTimeout, stmtRef)
+        }
+
+    internal suspend fun <R> runOnWriterForTest(block: (Connection, AtomicReference<Statement?>) -> R): R =
+        runTracked(isWrite = true, block = block)
+
+    internal suspend fun <R> runOnReaderForTest(block: (Connection, AtomicReference<Statement?>) -> R): R =
+        runTracked(isWrite = false, block = block)
+
+    private suspend fun <R> runTracked(
+        isWrite: Boolean,
+        block: (Connection, AtomicReference<Statement?>) -> R,
+    ): R {
+        // Step 1: check lifecycle state before acquiring any lane
+        currentCoroutineContext().ensureActive()
+        val activeLanes = requireOpenLanes()
+        inFlight.incrementAndGet()
+        try {
+            // Re-check state after incrementing inFlight to prevent racing with close()
+            if (_state.get() != DatabaseState.OPEN) {
+                throw DatabaseClosedException("Database is ${_state.get()}")
+            }
+            return if (isWrite) {
+                activeLanes.withWriter(block)
+            } else {
+                activeLanes.withReader(block)
+            }
+        } finally {
+            if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
+                drained.get()?.complete(Unit)
+            }
+        }
+    }
+
+    private fun requireOpenLanes(): ExecutionLanes {
+        val cur = _state.get()
+        if (cur != DatabaseState.OPEN) {
+            throw DatabaseClosedException("Database is not open (state=$cur)")
+        }
+        return lanes ?: throw DatabaseClosedException("Database is closed")
+    }
+}

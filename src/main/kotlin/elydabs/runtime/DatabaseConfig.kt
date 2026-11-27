@@ -1,0 +1,86 @@
+package elydabs.runtime
+
+import elydabs.query.ElyDabsDsl
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import java.nio.file.Path
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+enum class DatabaseState { NEW, OPENING, OPEN, CLOSING, CLOSED }
+
+data class SqliteConfig(
+    val path: Path,
+    val wal: Boolean = true,
+    val readers: Int = 3,
+    val busyTimeout: Duration = 5.seconds,
+) {
+    init {
+        require(readers >= 1) { "readers must be >= 1, got $readers" }
+        require(!busyTimeout.isNegative()) { "busyTimeout must be non-negative: $busyTimeout" }
+    }
+}
+
+data class ExecutionConfig(
+    val writeAcquireTimeout: Duration = 10.seconds,
+    val readAcquireTimeout: Duration = 10.seconds,
+    val queryTimeout: Duration = 10.seconds,
+    val closeTimeout: Duration = 5.seconds,
+    val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+) {
+    init {
+        require(writeAcquireTimeout.isPositive()) { "writeAcquireTimeout must be positive: $writeAcquireTimeout" }
+        require(readAcquireTimeout.isPositive()) { "readAcquireTimeout must be positive: $readAcquireTimeout" }
+        require(!queryTimeout.isNegative()) { "queryTimeout must be non-negative: $queryTimeout" }
+        require(!closeTimeout.isNegative()) { "closeTimeout must be non-negative: $closeTimeout" }
+    }
+}
+
+data class DatabaseConfig(
+    val sqlite: SqliteConfig,
+    val execution: ExecutionConfig = ExecutionConfig(),
+)
+
+@ElyDabsDsl
+class SqliteConfigBuilder internal constructor(private val path: Path) {
+    var wal: Boolean = true
+    var readers: Int = 3
+    var busyTimeout: Duration = 5.seconds
+
+    internal fun build(): SqliteConfig = SqliteConfig(path, wal, readers, busyTimeout)
+}
+
+@ElyDabsDsl
+class ExecutionConfigBuilder internal constructor() {
+    var writeAcquireTimeout: Duration = 10.seconds
+    var readAcquireTimeout: Duration = 10.seconds
+    var queryTimeout: Duration = 10.seconds
+    var closeTimeout: Duration = 5.seconds
+    var dispatcher: CoroutineDispatcher = Dispatchers.IO
+
+    internal fun build(): ExecutionConfig =
+        ExecutionConfig(writeAcquireTimeout, readAcquireTimeout, queryTimeout, closeTimeout, dispatcher)
+}
+
+@ElyDabsDsl
+class DatabaseConfigBuilder internal constructor() {
+    private var sqliteConfig: SqliteConfig? = null
+    private var executionConfig: ExecutionConfig = ExecutionConfig()
+
+    fun sqlite(path: String, block: SqliteConfigBuilder.() -> Unit = {}) {
+        sqlite(Path.of(path), block)
+    }
+
+    fun sqlite(path: Path, block: SqliteConfigBuilder.() -> Unit = {}) {
+        sqliteConfig = SqliteConfigBuilder(path).apply(block).build()
+    }
+
+    fun execution(block: ExecutionConfigBuilder.() -> Unit) {
+        executionConfig = ExecutionConfigBuilder().apply(block).build()
+    }
+
+    internal fun build(): DatabaseConfig {
+        val sqlite = sqliteConfig ?: throw IllegalStateException("sqlite(...) configuration is required")
+        return DatabaseConfig(sqlite, executionConfig)
+    }
+}
