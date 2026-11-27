@@ -1,5 +1,6 @@
 package elydabs.schema
 
+import elydabs.query.Expression
 import java.time.Instant
 import java.util.UUID
 import kotlin.properties.ReadOnlyProperty
@@ -15,7 +16,7 @@ class Column<T>(
     val type: SqlType<T>,
     val defaultValue: T? = null,
     val hasDefault: Boolean = false,
-) {
+) : Expression<T> {
     val nullable: Boolean get() = type.nullable
     override fun toString(): String = "${owner.tableName}.$name"
 }
@@ -40,12 +41,6 @@ class ColumnBuilder<T> internal constructor(
         return ReadOnlyProperty { _, _ -> column }
     }
 }
-
-fun <T : Any> ColumnBuilder<T>.nullable(): ColumnBuilder<T?> =
-    ColumnBuilder(explicitName, NullableSqlType(type), isPrimaryKey = false, defaultValue = defaultValue, hasDefault = hasDefault)
-
-fun <T : Any> ColumnBuilder<T>.primaryKey(): ColumnBuilder<T> =
-    ColumnBuilder(explicitName, type, isPrimaryKey = true, defaultValue = defaultValue, hasDefault = hasDefault)
 
 abstract class Table(val tableName: String) {
     private val _columns = mutableListOf<Column<*>>()
@@ -121,6 +116,12 @@ abstract class Table(val tableName: String) {
     protected fun uuid(name: String? = null): ColumnBuilder<UUID> = ColumnBuilder(name, UuidSqlType)
     protected fun instant(name: String? = null): ColumnBuilder<Instant> = ColumnBuilder(name, InstantSqlType)
     protected fun blob(name: String? = null): ColumnBuilder<ByteArray> = ColumnBuilder(name, BlobSqlType)
+
+    protected fun <T : Any> ColumnBuilder<T>.nullable(): ColumnBuilder<T?> =
+        ColumnBuilder(explicitName, NullableSqlType(type), isPrimaryKey = false, defaultValue = defaultValue, hasDefault = hasDefault)
+
+    protected fun <T : Any> ColumnBuilder<T>.primaryKey(): ColumnBuilder<T> =
+        ColumnBuilder(explicitName, type, isPrimaryKey = true, defaultValue = defaultValue, hasDefault = hasDefault)
 
     protected fun compositeKey(vararg columns: Column<*>): PrimaryKey = PrimaryKey(columns.toList())
 }
