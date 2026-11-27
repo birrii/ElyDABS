@@ -689,4 +689,111 @@ class DatabaseLanesAndLifecycleTest {
             db.close()
         }
     }
+
+    @Test
+    fun `db query allows CTE REPLACE scalar function while rejecting CTE REPLACE INTO on wal and non-wal`(@TempDir tempDir: Path) = runRealTimeTest {
+        for (useWal in listOf(false, true)) {
+            val db = database {
+                sqlite(tempDir.resolve("replace_wal_$useWal.db")) {
+                    wal = useWal
+                    if (useWal) readers = 1
+                }
+            }
+            db.open()
+            try {
+                val items = db.table(Items)
+                items.createIfAbsent()
+
+                val replaced = db.query("WITH x AS (SELECT 'abc' AS s) SELECT REPLACE(s, 'a', 'z') AS r FROM x")
+                    .map { it.string("r") }
+                    .singleOrNull()
+                assertEquals("zbc", replaced)
+
+                val replacedComment = db.query("WITH x AS (SELECT 'abc' AS s) SELECT REPLACE /* fn */ (s, 'b', 'y') AS r FROM x")
+                    .map { it.string("r") }
+                    .singleOrNull()
+                assertEquals("ayc", replacedComment)
+
+                assertFailsWith<InvalidQueryException> {
+                    db.query("""WITH x AS (SELECT 1) REPLACE INTO "items" ("id", "label") VALUES (1, 'x')""").toList()
+                }
+                assertFailsWith<InvalidQueryException> {
+                    db.query("""WITH x AS (SELECT 1) REPLACE /* dml */ INTO "items" ("id", "label") VALUES (1, 'x') RETURNING "id"""").toList()
+                }
+                assertEquals(0L, items.select().count())
+            } finally {
+                db.close()
+            }
+        }
+    }
+
+    @Test
+    fun `db query rejects mutating PRAGMAs while allowing read-only and introspection PRAGMAs`(@TempDir tempDir: Path) = runRealTimeTest {
+        for (useWal in listOf(false, true)) {
+            val db = database {
+                sqlite(tempDir.resolve("pragma_wal_$useWal.db")) {
+                    wal = useWal
+                    if (useWal) readers = 1
+                }
+            }
+            db.open()
+            try {
+                val items = db.table(Items)
+                items.createIfAbsent()
+
+                val initialJournalMode = db.query("PRAGMA journal_mode").map { it.string("journal_mode") }.singleOrNull()
+                val expectedJournalMode = if (useWal) "wal" else "delete"
+                assertEquals(expectedJournalMode, initialJournalMode)
+
+                val mutatingPragmas = listOf(
+                    "PRAGMA query_only = OFF",
+                    "PRAGMA query_only(0)",
+                    "PRAGMA main.query_only = 0",
+                    "PRAGMA /* comment */ \"query_only\" = OFF",
+                    "PRAGMA [query_only] = 0",
+                    "PRAGMA journal_mode = WAL",
+                    "PRAGMA journal_mode = DELETE",
+                    "PRAGMA wal_checkpoint(TRUNCATE)",
+                    "PRAGMA wal_checkpoint",
+                    "PRAGMA user_version = 1",
+                    "PRAGMA table_info(\"items\") = 1",
+                    "PRAGMA query_only; PRAGMA query_only = OFF",
+                    "EXPLAIN PRAGMA query_only = OFF",
+                    "EXPLAIN QUERY PLAN PRAGMA query_only = OFF",
+                )
+                for (sql in mutatingPragmas) {
+                    assertFailsWith<InvalidQueryException>("Expected InvalidQueryException for: $sql") {
+                        db.query(sql).toList()
+                    }
+                }
+
+                // WITH ... PRAGMA is rejected by SQLite before any mutation (and must not disable query_only)
+                assertFailsWith<QueryFailureException> {
+                    db.query("WITH x AS (SELECT 1) PRAGMA query_only = OFF").toList()
+                }
+
+                // Read-only PRAGMAs and introspection PRAGMAs continue to succeed
+                assertEquals(1, db.query("PRAGMA query_only").map { it.int("query_only") }.singleOrNull())
+                assertEquals(1, db.query("PRAGMA main.query_only;").map { it.int("query_only") }.singleOrNull())
+                assertEquals(expectedJournalMode, db.query("PRAGMA journal_mode").map { it.string("journal_mode") }.singleOrNull())
+
+                val tableInfoCols = db.query("""PRAGMA table_info("items")""").map { it.string("name") }.toList()
+                assertEquals(listOf("id", "label"), tableInfoCols)
+                val quotedIntrospection = db.query("""PRAGMA /* ok */ "main"."table_info"('items');""").map { it.string("name") }.toList()
+                assertEquals(listOf("id", "label"), quotedIntrospection)
+
+                // Reader connection must still reject raw JDBC writes with SQLITE_READONLY
+                val rawErr = assertFailsWith<SQLException> {
+                    db.runOnReaderForTest { conn, _ ->
+                        conn.createStatement().use {
+                            it.executeUpdate("""INSERT INTO "items" ("id", "label") VALUES (1, 'bad')""")
+                        }
+                    }
+                }
+                assertEquals(8, rawErr.errorCode and 0xFF)
+            } finally {
+                db.close()
+            }
+        }
+    }
 }
