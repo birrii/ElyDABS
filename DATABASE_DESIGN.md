@@ -125,7 +125,7 @@ object Homes : Table("homes") {
     val name by varchar(32)
     val world by varchar(64)
     val x by double(); val y by double(); val z by double()
-    override val primaryKey = compositeKey(owner, name)
+    override val primaryKey: PrimaryKey = compositeKey(owner, name)
 }
 
 val players = db.table(Players)
@@ -134,6 +134,7 @@ players.createIfAbsent()
 
 - `provideDelegate` lấy `KProperty.name` khi không có tên explicit; không cần runtime reflection scanning.
 - Tên SQL suy ra là **tên property nguyên văn**, không tự chuyển camelCase sang snake_case. Production schema khai báo tên explicit để đổi tên property không gây ngoài ý muốn.
+- `override val primaryKey: PrimaryKey = compositeKey(...)` nên khai báo kiểu `PrimaryKey` tường minh: trong Kotlin 2.4.21, anonymous `object : Table(...)` bỏ qua kiểu trả về sẽ gặp `TYPECHECKER_HAS_RUN_INTO_RECURSIVE_PROBLEM` khi tham chiếu property delegate `by` trong cùng body (xem `docs/adr/0002-phase0-dsl-findings.md`).
 - Freeze xảy ra ở lần `db.table(...)` đầu tiên, không phải trong constructor, vì property của subclass được khởi tạo sau constructor của `Table`. Lúc freeze validate duplicate column, empty identifier, conflicting primary key và invalid constraints.
 - Mỗi `Column` biết table sở hữu nó; xem 7 về validate ownership.
 - `createIfAbsent` phục vụ bootstrap và test. Production dùng migration (mục 13). `createIfAbsent` không đồng nghĩa schema đã đúng.
