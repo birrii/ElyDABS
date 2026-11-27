@@ -1,4 +1,4 @@
-# Kotlin-native Database Toolkit
+# ElyDABS — Kotlin-native Database Toolkit
 
 > Technical Design Document · v0.2 · Proposed architecture
 
@@ -520,9 +520,9 @@ Các quyết định này là đề xuất, chưa phải yêu cầu đã đượ
 
 ## 21. Open questions
 
-**Đã chốt ở v0.2 (đề xuất, xem ADR):** SQLite connection strategy (WAL, 1 writer, N reader); raw SQL có trong MVP; nested transaction bị từ chối; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP.
+**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, xem `docs/adr/0001-project-name-and-root-package.md`); SQLite connection strategy (WAL, 1 writer, N reader); raw SQL có trong MVP; nested transaction bị từ chối; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP.
 
-**Còn mở:** tên project; Kotlin version và context parameters baseline; số reader mặc định và `synchronous` pragma (cần đo); cách bật `BEGIN IMMEDIATE` qua sqlite-jdbc; shading/relocation chi tiết cho Bukkit; supported type precision; Java 21 baseline có phù hợp mọi consumer không (đặc biệt Kord/Ktor); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
+**Còn mở:** Kotlin version và context parameters baseline; số reader mặc định và `synchronous` pragma (cần đo); cách bật `BEGIN IMMEDIATE` qua sqlite-jdbc; shading/relocation chi tiết cho Bukkit; supported type precision; Java 21 baseline có phù hợp mọi consumer không (đặc biệt Kord/Ktor); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
 
 ## 22. Definition of success
 
