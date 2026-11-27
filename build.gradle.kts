@@ -17,6 +17,7 @@ dependencies {
     testImplementation(platform(libs.junit.bom))
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.kctfork.core)
     testRuntimeOnly(libs.junit.platform.launcher)
 }
 
