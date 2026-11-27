@@ -1,6 +1,7 @@
 package elydabs.runtime
 
 import elydabs.jdbc.JdbcAdapter
+import elydabs.jdbc.StatementCancelSlot
 import elydabs.query.CompiledStatement
 import elydabs.query.CreateTableStatement
 import elydabs.query.DatabaseClosedException
@@ -37,7 +38,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.sql.Connection
-import java.sql.Statement
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -339,15 +339,15 @@ class Database internal constructor(val config: DatabaseConfig) {
             JdbcAdapter.executeQueryRaw(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
 
-    internal suspend fun <R> runOnWriterForTest(block: (Connection, AtomicReference<Statement?>) -> R): R =
+    internal suspend fun <R> runOnWriterForTest(block: (Connection, StatementCancelSlot) -> R): R =
         runTracked(isWrite = true, block = block)
 
-    internal suspend fun <R> runOnReaderForTest(block: (Connection, AtomicReference<Statement?>) -> R): R =
+    internal suspend fun <R> runOnReaderForTest(block: (Connection, StatementCancelSlot) -> R): R =
         runTracked(isWrite = false, block = block)
 
     private suspend fun <R> runTracked(
         isWrite: Boolean,
-        block: (Connection, AtomicReference<Statement?>) -> R,
+        block: (Connection, StatementCancelSlot) -> R,
     ): R {
         // Step 1: check lifecycle state before acquiring any lane
         currentCoroutineContext().ensureActive()

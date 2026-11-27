@@ -1,5 +1,6 @@
 package elydabs.runtime
 
+import elydabs.jdbc.StatementCancelSlot
 import elydabs.query.LockTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -15,10 +16,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.sql.Connection
-import java.sql.Statement
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -38,13 +37,13 @@ internal class ExecutionLanes(
     private val readerDispatcher: CoroutineDispatcher? =
         if (readerConnections.isNotEmpty()) baseDispatcher.limitedParallelism(readerConnections.size) else null
 
-    private val activeStatements = ConcurrentHashMap.newKeySet<AtomicReference<Statement?>>()
+    private val activeSlots = ConcurrentHashMap.newKeySet<StatementCancelSlot>()
 
     val isWriterLocked: Boolean get() = writerMutex.isLocked
     val availableReaderPermits: Int get() = readerSemaphore?.availablePermits ?: 0
     val totalConnections: Int get() = 1 + readerConnections.size
 
-    suspend fun <R> withWriter(block: (Connection, AtomicReference<Statement?>) -> R): R {
+    suspend fun <R> withWriter(block: (Connection, StatementCancelSlot) -> R): R {
         currentCoroutineContext().ensureActive()
         try {
             withTimeout(writeAcquireTimeout) { writerMutex.lock() }
@@ -59,7 +58,7 @@ internal class ExecutionLanes(
         }
     }
 
-    suspend fun <R> withReader(block: (Connection, AtomicReference<Statement?>) -> R): R {
+    suspend fun <R> withReader(block: (Connection, StatementCancelSlot) -> R): R {
         val sem = readerSemaphore ?: return withWriter(block)
         val disp = readerDispatcher ?: return withWriter(block)
         currentCoroutineContext().ensureActive()
@@ -84,28 +83,28 @@ internal class ExecutionLanes(
     private suspend fun <R> runOnLane(
         dispatcher: CoroutineDispatcher,
         connection: Connection,
-        block: (Connection, AtomicReference<Statement?>) -> R,
+        block: (Connection, StatementCancelSlot) -> R,
     ): R {
-        val stmtRef = AtomicReference<Statement?>(null)
-        activeStatements.add(stmtRef)
+        val slot = StatementCancelSlot()
+        activeSlots.add(slot)
         val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
             if (cause is CancellationException) {
-                runCatching { stmtRef.get()?.cancel() }
+                slot.cancel()
             }
         }
         return try {
             withContext(dispatcher) {
-                block(connection, stmtRef)
+                block(connection, slot)
             }
         } finally {
             cancelHandle.dispose()
-            activeStatements.remove(stmtRef)
+            activeSlots.remove(slot)
         }
     }
 
     fun cancelAllActiveStatements() {
-        for (ref in activeStatements) {
-            runCatching { ref.get()?.cancel() }
+        for (slot in activeSlots) {
+            slot.cancel()
         }
     }
 

@@ -19,9 +19,39 @@ import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.sql.Statement
 import java.sql.Types
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.ceil
 import kotlin.time.Duration
+
+/**
+ * Race-free cancellation slot shared between a coroutine cancellation callback and a blocking JDBC call.
+ * If cancellation arrives before [attach], [attach] returns false so JDBC never enters native execution.
+ */
+internal class StatementCancelSlot {
+    private val cancelled = AtomicBoolean(false)
+    private val stmt = AtomicReference<Statement?>(null)
+
+    val isCancelled: Boolean get() = cancelled.get()
+
+    fun attach(statement: Statement): Boolean {
+        stmt.set(statement)
+        if (cancelled.get()) {
+            runCatching { statement.cancel() }
+            return false
+        }
+        return true
+    }
+
+    fun detach() {
+        stmt.set(null)
+    }
+
+    fun cancel() {
+        cancelled.set(true)
+        runCatching { stmt.get()?.cancel() }
+    }
+}
 
 internal object JdbcAdapter {
 
@@ -86,8 +116,8 @@ internal object JdbcAdapter {
         connection: Connection,
         compiled: CompiledStatement,
         queryTimeout: Duration,
-        activeStatement: AtomicReference<Statement?>? = null,
-    ): Int = withPreparedStatement(connection, compiled, queryTimeout, activeStatement) { ps ->
+        cancelSlot: StatementCancelSlot? = null,
+    ): Int = withPreparedStatement(connection, compiled, queryTimeout, cancelSlot) { ps ->
         ps.executeUpdate()
     }
 
@@ -95,22 +125,26 @@ internal object JdbcAdapter {
         connection: Connection,
         compiled: CompiledStatement,
         queryTimeout: Duration,
-        activeStatement: AtomicReference<Statement?>? = null,
+        cancelSlot: StatementCancelSlot? = null,
     ): Long? {
+        if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
         try {
             connection.prepareStatement(compiled.sql, Statement.RETURN_GENERATED_KEYS).use { ps ->
                 configureAndBind(ps, compiled.bindings, queryTimeout)
-                activeStatement?.set(ps)
+                if (cancelSlot != null && !cancelSlot.attach(ps)) {
+                    throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
+                }
                 try {
                     ps.executeUpdate()
                     ps.generatedKeys.use { rs ->
                         return if (rs.next()) rs.getLong(1) else null
                     }
                 } finally {
-                    activeStatement?.set(null)
+                    cancelSlot?.detach()
                 }
             }
         } catch (e: SQLException) {
+            if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled", e)
             throw mapSqlException(e, "executeInsertReturningGeneratedKey")
         }
     }
@@ -120,8 +154,8 @@ internal object JdbcAdapter {
         compiled: CompiledStatement,
         columns: List<Column<*>>,
         queryTimeout: Duration,
-        activeStatement: AtomicReference<Statement?>? = null,
-    ): List<Row> = withPreparedStatement(connection, compiled, queryTimeout, activeStatement) { ps ->
+        cancelSlot: StatementCancelSlot? = null,
+    ): List<Row> = withPreparedStatement(connection, compiled, queryTimeout, cancelSlot) { ps ->
         ps.executeQuery().use { rs ->
             val rows = mutableListOf<Row>()
             while (rs.next()) {
@@ -139,8 +173,8 @@ internal object JdbcAdapter {
         connection: Connection,
         compiled: CompiledStatement,
         queryTimeout: Duration,
-        activeStatement: AtomicReference<Statement?>? = null,
-    ): List<RawRow> = withPreparedStatement(connection, compiled, queryTimeout, activeStatement) { ps ->
+        cancelSlot: StatementCancelSlot? = null,
+    ): List<RawRow> = withPreparedStatement(connection, compiled, queryTimeout, cancelSlot) { ps ->
         ps.executeQuery().use { rs ->
             val meta = rs.metaData
             val colCount = meta.columnCount
@@ -160,20 +194,24 @@ internal object JdbcAdapter {
         connection: Connection,
         compiled: CompiledStatement,
         queryTimeout: Duration,
-        activeStatement: AtomicReference<Statement?>?,
+        cancelSlot: StatementCancelSlot?,
         block: (PreparedStatement) -> R,
     ): R {
+        if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
         try {
             connection.prepareStatement(compiled.sql).use { ps ->
                 configureAndBind(ps, compiled.bindings, queryTimeout)
-                activeStatement?.set(ps)
+                if (cancelSlot != null && !cancelSlot.attach(ps)) {
+                    throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
+                }
                 try {
                     return block(ps)
                 } finally {
-                    activeStatement?.set(null)
+                    cancelSlot?.detach()
                 }
             }
         } catch (e: SQLException) {
+            if (cancelSlot?.isCancelled == true) throw kotlinx.coroutines.CancellationException("Query cancelled", e)
             throw mapSqlException(e, "query")
         }
     }
