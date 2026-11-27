@@ -1,12 +1,15 @@
 package elydabs.sqlite
 
 import elydabs.query.Arithmetic
+import elydabs.query.BatchInsertStatement
 import elydabs.query.Binding
 import elydabs.query.Comparison
 import elydabs.query.CompiledStatement
 import elydabs.query.CreateTableStatement
 import elydabs.query.DeleteStatement
 import elydabs.query.Dialect
+import elydabs.query.DialectCapabilities
+import elydabs.query.DropTableStatement
 import elydabs.query.Expression
 import elydabs.query.InList
 import elydabs.query.InsertStatement
@@ -17,7 +20,10 @@ import elydabs.query.NullCheck
 import elydabs.query.Parameter
 import elydabs.query.SelectStatement
 import elydabs.query.Statement
+import elydabs.query.TruncateTableStatement
+import elydabs.query.UnsupportedCapabilityException
 import elydabs.query.UpdateStatement
+import elydabs.query.UpsertStatement
 import elydabs.schema.BlobSqlType
 import elydabs.schema.BooleanSqlType
 import elydabs.schema.Column
@@ -31,7 +37,34 @@ import elydabs.schema.SqlType
 import elydabs.schema.StringSqlType
 import elydabs.schema.UuidSqlType
 
-object SqliteDialect : Dialect {
+data class SqliteVersion(val major: Int, val minor: Int, val patch: Int) : Comparable<SqliteVersion> {
+    override fun compareTo(other: SqliteVersion): Int =
+        compareValuesBy(this, other, SqliteVersion::major, SqliteVersion::minor, SqliteVersion::patch)
+
+    override fun toString(): String = "$major.$minor.$patch"
+
+    companion object {
+        val UPSERT_MIN = SqliteVersion(3, 24, 0)
+        val RETURNING_MIN = SqliteVersion(3, 35, 0)
+
+        fun parse(raw: String): SqliteVersion {
+            val parts = raw.trim().split('.')
+            require(parts.size >= 3) { "Invalid SQLite version string: '$raw'" }
+            return SqliteVersion(parts[0].toInt(), parts[1].toInt(), parts[2].takeWhile { it.isDigit() }.toInt())
+        }
+    }
+}
+
+open class SqliteDialect(
+    val sqliteVersion: SqliteVersion = SqliteVersion(3, 54, 1),
+) : Dialect {
+
+    override val capabilities: DialectCapabilities = DialectCapabilities(
+        supportsUpsert = sqliteVersion >= SqliteVersion.UPSERT_MIN,
+        supportsReturning = sqliteVersion >= SqliteVersion.RETURNING_MIN,
+        supportsGeneratedKeys = true,
+        supportsTruncate = false,
+    )
 
     override fun quote(identifier: String): String {
         if (identifier.isBlank() || identifier.indexOf('\u0000') >= 0) {
@@ -42,7 +75,13 @@ object SqliteDialect : Dialect {
 
     override fun compile(statement: Statement): CompiledStatement = when (statement) {
         is CreateTableStatement -> compileCreateTable(statement)
+        is DropTableStatement -> compileDropTable(statement)
+        is TruncateTableStatement -> throw UnsupportedCapabilityException(
+            "SQLite does not support TRUNCATE TABLE; use explicit deleteAll() on '${statement.table.tableName}'",
+        )
         is InsertStatement -> compileInsert(statement)
+        is UpsertStatement -> compileUpsert(statement)
+        is BatchInsertStatement -> compileBatchInsert(statement)
         is SelectStatement -> compileSelect(statement)
         is UpdateStatement -> compileUpdate(statement)
         is DeleteStatement -> compileDelete(statement)
@@ -68,14 +107,47 @@ object SqliteDialect : Dialect {
         )
     }
 
+    private fun compileDropTable(stmt: DropTableStatement): CompiledStatement {
+        stmt.table.freeze()
+        val ifExists = if (stmt.ifExists) "IF EXISTS " else ""
+        return CompiledStatement("DROP TABLE $ifExists${quote(stmt.table.tableName)}", emptyList())
+    }
+
     private fun compileInsert(stmt: InsertStatement): CompiledStatement {
         val bindings = mutableListOf<Binding<*>>()
         val cols = stmt.assignments.joinToString(", ") { quote(it.column.name) }
         val vals = stmt.assignments.joinToString(", ") { renderExpr(it.value, bindings) }
-        return CompiledStatement(
-            sql = "INSERT INTO ${quote(stmt.table.tableName)} ($cols) VALUES ($vals)",
-            bindings = bindings,
+        val orIgnore = if (stmt.orIgnore) "OR IGNORE " else ""
+        val sb = StringBuilder("INSERT ${orIgnore}INTO ${quote(stmt.table.tableName)} ($cols) VALUES ($vals)")
+        appendReturning(sb, stmt.returning)
+        return CompiledStatement(sb.toString(), bindings)
+    }
+
+    private fun compileUpsert(stmt: UpsertStatement): CompiledStatement {
+        if (!capabilities.supportsUpsert) {
+            throw UnsupportedCapabilityException("UPSERT requires SQLite >= ${SqliteVersion.UPSERT_MIN}, current: $sqliteVersion")
+        }
+        val bindings = mutableListOf<Binding<*>>()
+        val cols = stmt.assignments.joinToString(", ") { quote(it.column.name) }
+        val vals = stmt.assignments.joinToString(", ") { renderExpr(it.value, bindings) }
+        val conflictCols = stmt.conflictOn.joinToString(", ") { quote(it.name) }
+        val updates = stmt.onConflictUpdate.joinToString(", ") { "${quote(it.column.name)} = ${renderExpr(it.value, bindings)}" }
+        val sb = StringBuilder(
+            "INSERT INTO ${quote(stmt.table.tableName)} ($cols) VALUES ($vals) ON CONFLICT ($conflictCols) DO UPDATE SET $updates",
         )
+        appendReturning(sb, stmt.returning)
+        return CompiledStatement(sb.toString(), bindings)
+    }
+
+    private fun compileBatchInsert(stmt: BatchInsertStatement): CompiledStatement {
+        val bindings = mutableListOf<Binding<*>>()
+        val cols = stmt.columns.joinToString(", ") { quote(it.name) }
+        val valueTuples = stmt.rows.joinToString(", ") { row ->
+            "(${row.joinToString(", ") { renderExpr(it, bindings) }})"
+        }
+        val sb = StringBuilder("INSERT INTO ${quote(stmt.table.tableName)} ($cols) VALUES $valueTuples")
+        appendReturning(sb, stmt.returning)
+        return CompiledStatement(sb.toString(), bindings)
     }
 
     private fun compileSelect(stmt: SelectStatement): CompiledStatement {
@@ -97,6 +169,7 @@ object SqliteDialect : Dialect {
         val sets = stmt.assignments.joinToString(", ") { "${quote(it.column.name)} = ${renderExpr(it.value, bindings)}" }
         val sb = StringBuilder("UPDATE ").append(quote(stmt.table.tableName)).append(" SET ").append(sets)
         stmt.where?.let { sb.append(" WHERE ").append(renderExpr(it, bindings)) }
+        appendReturning(sb, stmt.returning)
         return CompiledStatement(sb.toString(), bindings)
     }
 
@@ -104,7 +177,16 @@ object SqliteDialect : Dialect {
         val bindings = mutableListOf<Binding<*>>()
         val sb = StringBuilder("DELETE FROM ").append(quote(stmt.table.tableName))
         stmt.where?.let { sb.append(" WHERE ").append(renderExpr(it, bindings)) }
+        appendReturning(sb, stmt.returning)
         return CompiledStatement(sb.toString(), bindings)
+    }
+
+    private fun appendReturning(sb: StringBuilder, returning: List<Column<*>>) {
+        if (returning.isEmpty()) return
+        if (!capabilities.supportsReturning) {
+            throw UnsupportedCapabilityException("RETURNING requires SQLite >= ${SqliteVersion.RETURNING_MIN}, current: $sqliteVersion")
+        }
+        sb.append(" RETURNING ").append(returning.joinToString(", ") { qualified(it) })
     }
 
     private fun renderExpr(expr: Expression<*>, bindings: MutableList<Binding<*>>): String = when (expr) {
@@ -158,5 +240,9 @@ object SqliteDialect : Dialect {
             is String -> "'${raw.replace("'", "''")}'"
             else -> throw SchemaException("Unsupported default literal type for column '${col.name}': ${raw::class.simpleName}")
         }
+    }
+
+    companion object : SqliteDialect() {
+        fun forVersion(version: SqliteVersion): SqliteDialect = SqliteDialect(version)
     }
 }
