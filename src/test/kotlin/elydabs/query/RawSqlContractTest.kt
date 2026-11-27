@@ -1,6 +1,5 @@
 package elydabs.query
 
-import elydabs.jdbc.MissingColumnException
 import elydabs.jdbc.SpikeDatabase
 import elydabs.schema.Table
 import elydabs.sqlite.SqliteVersion

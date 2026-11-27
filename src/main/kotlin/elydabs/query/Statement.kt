@@ -7,9 +7,6 @@ import elydabs.schema.Table
 @DslMarker
 annotation class ElyDabsDsl
 
-class InvalidQueryException(message: String) : RuntimeException(message)
-class UnsupportedCapabilityException(message: String) : RuntimeException(message)
-
 data class DialectCapabilities(
     val supportsUpsert: Boolean,
     val supportsReturning: Boolean,

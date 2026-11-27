@@ -12,8 +12,6 @@ import elydabs.schema.UuidSqlType
 import java.time.Instant
 import java.util.UUID
 
-class UnsupportedParameterTypeException(message: String) : RuntimeException(message)
-
 fun bindRawParameter(value: Any?): Binding<*> = when (value) {
     null -> Binding(null, NullSqlType)
     is Int -> Binding(value, IntSqlType)

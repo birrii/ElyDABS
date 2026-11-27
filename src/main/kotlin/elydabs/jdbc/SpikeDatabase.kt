@@ -6,6 +6,9 @@ import elydabs.query.CreateTableStatement
 import elydabs.query.DeleteBuilder
 import elydabs.query.Dialect
 import elydabs.query.InsertBuilder
+import elydabs.query.MissingColumnException
+import elydabs.query.RawRow
+import elydabs.query.Row
 import elydabs.query.SelectBuilder
 import elydabs.query.SelectStatement
 import elydabs.query.UpdateBuilder
@@ -14,55 +17,15 @@ import elydabs.query.buildInsert
 import elydabs.query.buildSelect
 import elydabs.query.buildUpdate
 import elydabs.query.compileRawSql
-import elydabs.schema.BigDecimalSqlType
-import elydabs.schema.BlobSqlType
-import elydabs.schema.BooleanSqlType
 import elydabs.schema.Column
-import elydabs.schema.DoubleSqlType
-import elydabs.schema.InstantSqlType
-import elydabs.schema.IntSqlType
-import elydabs.schema.LongSqlType
 import elydabs.schema.SqlType
-import elydabs.schema.StringSqlType
 import elydabs.schema.Table
-import elydabs.schema.UuidSqlType
 import elydabs.sqlite.SqliteDialect
-import java.math.BigDecimal
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
 import java.sql.Types
-import java.time.Instant
-import java.util.UUID
-
-class MissingColumnException(message: String) : RuntimeException(message)
-
-class RawRow internal constructor(private val values: Map<String, Any?>) {
-    private fun raw(name: String): Any? {
-        if (!values.containsKey(name)) throw MissingColumnException("Column '$name' was not present in result")
-        return values[name]
-    }
-
-    fun int(name: String): Int = IntSqlType.fromRaw(raw(name))
-    fun intOrNull(name: String): Int? = raw(name)?.let(IntSqlType::fromRaw)
-    fun long(name: String): Long = LongSqlType.fromRaw(raw(name))
-    fun longOrNull(name: String): Long? = raw(name)?.let(LongSqlType::fromRaw)
-    fun double(name: String): Double = DoubleSqlType.fromRaw(raw(name))
-    fun doubleOrNull(name: String): Double? = raw(name)?.let(DoubleSqlType::fromRaw)
-    fun boolean(name: String): Boolean = BooleanSqlType.fromRaw(raw(name))
-    fun booleanOrNull(name: String): Boolean? = raw(name)?.let(BooleanSqlType::fromRaw)
-    fun string(name: String): String = StringSqlType().fromRaw(raw(name))
-    fun stringOrNull(name: String): String? = raw(name)?.let(StringSqlType()::fromRaw)
-    fun uuid(name: String): UUID = UuidSqlType.fromRaw(raw(name))
-    fun uuidOrNull(name: String): UUID? = raw(name)?.let(UuidSqlType::fromRaw)
-    fun instant(name: String): Instant = InstantSqlType.fromRaw(raw(name))
-    fun instantOrNull(name: String): Instant? = raw(name)?.let(InstantSqlType::fromRaw)
-    fun blob(name: String): ByteArray = BlobSqlType.fromRaw(raw(name))
-    fun blobOrNull(name: String): ByteArray? = raw(name)?.let(BlobSqlType::fromRaw)
-    fun bigDecimal(name: String, scale: Int = 2): BigDecimal = BigDecimalSqlType(scale).fromRaw(raw(name))
-    fun bigDecimalOrNull(name: String, scale: Int = 2): BigDecimal? = raw(name)?.let(BigDecimalSqlType(scale)::fromRaw)
-}
 
 class SpikeRawQuery<R> internal constructor(
     private val db: SpikeDatabase,
@@ -75,16 +38,6 @@ class SpikeRawQuery<R> internal constructor(
     fun toList(): List<R> = db.queryRawRows(compiled).map(mapper)
 
     fun firstOrNull(): R? = toList().firstOrNull()
-}
-
-class Row internal constructor(private val values: Map<Column<*>, Any?>) {
-    @Suppress("UNCHECKED_CAST")
-    operator fun <T> get(column: Column<T>): T {
-        if (!values.containsKey(column)) {
-            throw MissingColumnException("Column '${column.owner.tableName}.${column.name}' was not selected")
-        }
-        return values[column] as T
-    }
 }
 
 class SpikeQuery<R> internal constructor(

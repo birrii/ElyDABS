@@ -1,6 +1,7 @@
 package elydabs.jdbc
 
 import elydabs.query.InvalidQueryException
+import elydabs.query.MissingColumnException
 import elydabs.query.and
 import elydabs.query.desc
 import elydabs.query.eq
