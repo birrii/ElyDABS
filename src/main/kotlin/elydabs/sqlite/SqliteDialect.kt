@@ -24,6 +24,7 @@ import elydabs.query.TruncateTableStatement
 import elydabs.query.UnsupportedCapabilityException
 import elydabs.query.UpdateStatement
 import elydabs.query.UpsertStatement
+import elydabs.schema.BigDecimalSqlType
 import elydabs.schema.BlobSqlType
 import elydabs.schema.BooleanSqlType
 import elydabs.schema.Column
@@ -35,6 +36,7 @@ import elydabs.schema.NullableSqlType
 import elydabs.schema.SchemaException
 import elydabs.schema.SqlType
 import elydabs.schema.StringSqlType
+import elydabs.schema.UuidBinarySqlType
 import elydabs.schema.UuidSqlType
 
 data class SqliteVersion(val major: Int, val minor: Int, val patch: Int) : Comparable<SqliteVersion> {
@@ -95,6 +97,9 @@ open class SqliteDialect(
             sb.append(quote(col.name)).append(' ').append(sqliteTypeName(col.type))
             if (!col.nullable) sb.append(" NOT NULL")
             if (col.hasDefault) sb.append(" DEFAULT ").append(formatDefaultLiteral(col))
+            maxLengthOf(col.type)?.let { maxLen ->
+                sb.append(" CHECK (length(").append(quote(col.name)).append(") <= ").append(maxLen).append(')')
+            }
             parts += sb.toString()
         }
         stmt.table.effectivePrimaryKey?.let { pk ->
@@ -222,12 +227,18 @@ open class SqliteDialect(
 
     private fun qualified(column: Column<*>): String = "${quote(column.owner.tableName)}.${quote(column.name)}"
 
+    private fun maxLengthOf(type: SqlType<*>): Int? = when (type) {
+        is NullableSqlType<*> -> maxLengthOf(type.inner)
+        is StringSqlType -> type.maxLength
+        else -> null
+    }
+
     private fun sqliteTypeName(type: SqlType<*>): String = when (type) {
         is NullableSqlType<*> -> sqliteTypeName(type.inner)
         IntSqlType, LongSqlType, BooleanSqlType, InstantSqlType -> "INTEGER"
         DoubleSqlType -> "REAL"
-        is StringSqlType, UuidSqlType -> "TEXT"
-        BlobSqlType -> "BLOB"
+        is StringSqlType, UuidSqlType, BigDecimalSqlType -> "TEXT"
+        BlobSqlType, UuidBinarySqlType -> "BLOB"
         else -> throw SchemaException("Unsupported SqlType for SQLite: ${type::class.simpleName}")
     }
 

@@ -1,6 +1,7 @@
 package elydabs.schema
 
 import elydabs.query.Expression
+import java.math.BigDecimal
 import java.time.Instant
 import java.util.UUID
 import kotlin.properties.ReadOnlyProperty
@@ -114,8 +115,10 @@ abstract class Table(val tableName: String) {
     }
     protected fun text(name: String? = null): ColumnBuilder<String> = ColumnBuilder(name, StringSqlType())
     protected fun uuid(name: String? = null): ColumnBuilder<UUID> = ColumnBuilder(name, UuidSqlType)
+    protected fun uuidBinary(name: String? = null): ColumnBuilder<UUID> = ColumnBuilder(name, UuidBinarySqlType)
     protected fun instant(name: String? = null): ColumnBuilder<Instant> = ColumnBuilder(name, InstantSqlType)
     protected fun blob(name: String? = null): ColumnBuilder<ByteArray> = ColumnBuilder(name, BlobSqlType)
+    protected fun bigDecimal(name: String? = null): ColumnBuilder<BigDecimal> = ColumnBuilder(name, BigDecimalSqlType)
 
     protected fun <T : Any> ColumnBuilder<T>.nullable(): ColumnBuilder<T?> =
         ColumnBuilder(explicitName, NullableSqlType(type), isPrimaryKey = false, defaultValue = defaultValue, hasDefault = hasDefault)

@@ -53,13 +53,13 @@ class SqliteDialectTest {
     fun `compiles CREATE TABLE for Players and Homes with composite key`() {
         val playersSql = SqliteDialect.compile(CreateTableStatement(Players)).sql
         assertEquals(
-            """CREATE TABLE IF NOT EXISTS "players" ("id" TEXT NOT NULL, "name" TEXT NOT NULL, "balance" INTEGER NOT NULL DEFAULT 0, "last_seen" INTEGER, PRIMARY KEY ("id"))""",
+            """CREATE TABLE IF NOT EXISTS "players" ("id" TEXT NOT NULL, "name" TEXT NOT NULL CHECK (length("name") <= 16), "balance" INTEGER NOT NULL DEFAULT 0, "last_seen" INTEGER, PRIMARY KEY ("id"))""",
             playersSql,
         )
 
         val homesSql = SqliteDialect.compile(CreateTableStatement(Homes)).sql
         assertEquals(
-            """CREATE TABLE IF NOT EXISTS "homes" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL, "world" TEXT NOT NULL, "x" REAL NOT NULL, "y" REAL NOT NULL, "z" REAL NOT NULL, PRIMARY KEY ("owner", "name"))""",
+            """CREATE TABLE IF NOT EXISTS "homes" ("owner" TEXT NOT NULL, "name" TEXT NOT NULL CHECK (length("name") <= 32), "world" TEXT NOT NULL CHECK (length("world") <= 64), "x" REAL NOT NULL, "y" REAL NOT NULL, "z" REAL NOT NULL, PRIMARY KEY ("owner", "name"))""",
             homesSql,
         )
     }

@@ -169,7 +169,7 @@ class SqliteSpikeIntegrationTest {
             players.createIfAbsent()
 
             val id = UUID.randomUUID()
-            val payload = "'; DROP TABLE players; --"
+            val payload = "'; DROP TABLE x;" // 16 chars: fits varchar(16) CHECK while testing SQLi safety
             players.insert {
                 this[Players.id] = id
                 this[Players.name] = payload
