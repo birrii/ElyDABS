@@ -1,0 +1,529 @@
+# Kotlin-native Database Toolkit
+
+> Technical Design Document · v0.2 · Proposed architecture
+
+## 1. Tầm nhìn và định vị
+
+Một wrapper mỏng quanh JDBC/SQLite cho các dự án Kotlin của tác giả: Bukkit/Paper plugin, Kord bot, Ktor backend. Database là một object rõ ràng (database, table, row, transaction) với API nhất quán, thay cho JDBC boilerplate, dispatcher và connection management ở từng consumer.
+
+Thư viện **không** tập trung vào việc xây statement. Typed DSL chỉ phủ các thao tác CRUD phổ biến; truy vấn phức tạp dùng raw SQL có parameter và map về `Row` (xem 6.5). Raw SQL là công dân hạng nhất, không phải lối thoát bất đắc dĩ.
+
+Không phải full ORM. Không cạnh tranh Exposed/SQLDelight, không hỗ trợ Java consumer, không tối đa hóa số người dùng.
+
+Mô hình phát triển là agent-driven: tài liệu này là nguồn sự thật, API giữ nhỏ, quy ước rõ, test là tiêu chí chấp nhận (xem mục 20).
+
+**Vì sao tự làm thay vì dùng thư viện có sẵn:**
+
+1. Transaction/cancellation semantics coroutine-first, tường minh.
+2. Chiến lược SQLite (WAL, 1 writer, N reader) là mặc định có sẵn thay vì tự cấu hình ở mỗi project.
+3. Bề mặt API nhỏ để agent giữ nhất quán qua nhiều project.
+
+Nếu spike ở Phase 0 cho thấy một thư viện có sẵn cộng wrapper mỏng đáp ứng tốt hơn, dừng ở đó là kết quả hợp lệ.
+
+## 2. Design principles
+
+- Kotlin-only: ưu tiên idiomatic Kotlin, không thiết kế API vì Java interoperability.
+- Coroutine-first: mọi I/O có thể suspend; structured concurrency, cancellation và lifecycle là phần cốt lõi.
+- Thin by default: chỉ có abstraction khi một use case thực tế cần; không dựng hệ thống query tổng quát.
+- Object-first: database, table, column và query là đối tượng có hành vi rõ ràng.
+- Type-safe: generic type, nullability và typed expression thay cho string SQL ở value API.
+- Explicit I/O: khai báo schema, xây query và compile không thực hiện I/O.
+- Immutable query model: query có thể tái sử dụng và chia sẻ an toàn.
+- Composition over inheritance: interface nhỏ, extension và composition; Table subclass chỉ là DSL tiện dụng.
+- No hidden magic: không entity proxy, lazy loading ngầm, tự chạy migration phá hủy dữ liệu, hay tự đổi tên cột.
+- SQL không bị che giấu: luôn xem được SQL sinh ra; raw SQL có parameter luôn khả dụng.
+- Framework-agnostic core: không import Bukkit, Kord hay Ktor; adapter nằm ngoài core.
+- Minimal dependencies: Kotlin stdlib, kotlinx.coroutines, JDBC và SQLite driver. Không pool bên thứ ba cho SQLite.
+- Personal-first: chỉ thêm khi có use case thực tế; không cần hỗ trợ mọi dialect hoặc mọi phiên bản Kotlin.
+
+## 3. Phạm vi và non-goals
+
+**MVP:** SQLite (WAL), schema declaration, createIfAbsent/drop/truncate, typed CRUD gồm `insertOrIgnore`, `upsert` và batch insert, raw SQL có parameter, predicate AST nhỏ, transaction, coroutine runtime với writer/reader lane, lifecycle, integration tests.
+
+**Sau MVP, theo thứ tự ưu tiên:** versioned migration tối giản (mục 13), index/foreign key trong DSL (trong lúc chờ: viết raw DDL trong migration), pagination, join, aggregation, streaming, drift check chỉ-đọc, MariaDB/PostgreSQL.
+
+**Không thuộc phạm vi:** full ORM, entity tracking, lazy relationship, distributed transaction, reactive cache, automatic destructive migration, schema diff tự động, Kotlin Multiplatform, query optimizer, abstraction đa dialect trước khi có dialect thứ hai. JVM là target; Java 21 là baseline đề xuất.
+
+## 4. Kiến trúc tổng thể
+
+```text
+Consumer (Bukkit plugin / Kord bot / Ktor backend)
+          |
+Kotlin DSL + bound object API        raw SQL API
+          |                               |
+Schema model + minimal predicate AST      |
+          |                               |
+SqliteDialect -> CompiledStatement <------+
+          |
+Execution: writer lane (1 connection + Mutex)
+           reader lane (N connections + Semaphore)
+          |
+JDBC adapter (sqlite-jdbc) + connection init hook
+```
+
+Schema model không biết JDBC. Compiler không thực thi query. Runtime không tự quyết định semantics SQL. JDBC adapter chịu trách nhiệm bind/decode và quản lý tài nguyên. Consumer không phải gọi `withContext(IO)` cho từng query.
+
+## 5. Object model
+
+| Object | Trách nhiệm |
+|---|---|
+| Database | Lifecycle, execution lanes, dialect, transaction, bound tables |
+| Table | Schema definition, identity, columns, constraints |
+| BoundTable<T : Table> | Table gắn với một database cụ thể; CRUD và DDL |
+| Column<T> | Tên, owner table, type, nullability, metadata |
+| SqlType<T> | Mapping giữa Kotlin value và SQL/JDBC |
+| Expression<T> | Typed AST node |
+| Predicate | SQL boolean expression, bao gồm three-valued logic |
+| Query<R> | Immutable query plan và result mapping |
+| Row | Snapshot typed access vào dữ liệu đã materialize |
+| Transaction | Lane + connection scope, commit/rollback, execution |
+| Dialect | Interface nhỏ: compile SQL, quote identifier, capabilities. Chỉ có `SqliteDialect` |
+| Migration | Bước nâng version schema, có thứ tự (mục 13) |
+
+Phân biệt Table definition với BoundTable để cùng một schema dùng được trên nhiều database mà không giữ global mutable connection. Schema definition được freeze; bound handle không sở hữu connection lâu dài.
+
+## 6. API concept
+
+Tất cả snippet dưới đây là thiết kế mục tiêu, chưa phải API đã biên dịch hoặc benchmark.
+
+### 6.1 Database lifecycle
+
+```kotlin
+val db = database {
+    sqlite("data.db") {
+        wal = true            // mặc định true; false -> toàn bộ operation qua 1 connection
+        readers = 3
+        busyTimeout = 5.seconds
+    }
+    execution {
+        writeAcquireTimeout = 10.seconds
+        queryTimeout = 10.seconds
+    }
+}
+db.open()
+try {
+    // database operations
+} finally {
+    db.close()
+}
+```
+
+`database {}` chỉ tạo configuration/object. `open()` thực hiện I/O. State machine: NEW -> OPENING -> OPEN -> CLOSING -> CLOSED; failure được biểu diễn rõ. Close idempotent, ngừng nhận operation mới, chờ hoặc hủy operation đang chạy theo policy rồi đóng mọi connection. Không tự mở lại database đã đóng.
+
+### 6.2 Schema DSL và property delegation
+
+```kotlin
+object Players : Table("players") {
+    val id by uuid().primaryKey()
+    val name by varchar(16)
+    val balance by long().default(0L)
+    val lastSeen by instant("last_seen").nullable()
+}
+
+object Homes : Table("homes") {
+    val owner by uuid()
+    val name by varchar(32)
+    val world by varchar(64)
+    val x by double(); val y by double(); val z by double()
+    override val primaryKey = compositeKey(owner, name)
+}
+
+val players = db.table(Players)
+players.createIfAbsent()
+```
+
+- `provideDelegate` lấy `KProperty.name` khi không có tên explicit; không cần runtime reflection scanning.
+- Tên SQL suy ra là **tên property nguyên văn**, không tự chuyển camelCase sang snake_case. Production schema khai báo tên explicit để đổi tên property không gây ngoài ý muốn.
+- Freeze xảy ra ở lần `db.table(...)` đầu tiên, không phải trong constructor, vì property của subclass được khởi tạo sau constructor của `Table`. Lúc freeze validate duplicate column, empty identifier, conflicting primary key và invalid constraints.
+- Mỗi `Column` biết table sở hữu nó; xem 7 về validate ownership.
+- `createIfAbsent` phục vụ bootstrap và test. Production dùng migration (mục 13). `createIfAbsent` không đồng nghĩa schema đã đúng.
+
+### 6.3 CRUD
+
+```kotlin
+players.insert {
+    this[Players.id] = playerId
+    this[Players.name] = "Steve"
+    this[Players.balance] = 1000L
+}
+val query = players.select {
+    where { Players.balance gt 1000L }
+    orderBy(Players.balance.desc())
+    limit(10)
+}
+val rows = query.toList()
+val first = query.firstOrNull()
+players.update {
+    set(Players.balance, Players.balance + 500L)
+    where { Players.id eq playerId }
+}
+players.delete {
+    where { Players.id eq playerId }
+}
+```
+
+**Insert-or-update, thường gặp ở Homes, cooldown, settings:**
+
+```kotlin
+players.insertOrIgnore {
+    this[Players.id] = playerId
+    this[Players.name] = "Steve"
+}
+players.upsert(conflictOn = Players.id) {
+    this[Players.id] = playerId
+    this[Players.name] = "Steve"
+    onConflictUpdate { set(Players.name, "Steve") }
+}
+players.insertAll(newPlayers) { p ->             // batch, một transaction
+    this[Players.id] = p.id
+    this[Players.name] = p.name
+}
+```
+
+Update/delete không có predicate bị từ chối mặc định; thao tác toàn bảng dùng API explicit `updateAll`, `deleteAll`. `drop()` và `truncate()` luôn explicit; SQLite không có TRUNCATE nên dialect báo lỗi hoặc cung cấp API khác có semantics rõ ràng (`DELETE` không điều kiện). Insert phân biệt omitted column (database default) và explicit null. Update trả affected rows. Generated keys và `RETURNING` là capability của dialect, kiểm tra theo phiên bản SQLite thực tế lúc `open()`; upsert cần SQLite hỗ trợ `ON CONFLICT DO UPDATE`.
+
+### 6.4 Mapping
+
+```kotlin
+data class Account(val id: UUID, val balance: Long)
+val accounts = players.select().map {
+    Account(it[Players.id], it[Players.balance])
+}.toList()
+```
+
+Row là snapshot, không giữ ResultSet sau khi connection release. Access column không được select phải báo `MissingColumn`; SQL NULL khác với missing column. Projection và alias cần identity riêng khi có join (sau MVP). Mapping mặc định chạy trong execution pipeline; mapper phải pure, không gọi Bukkit/Kord/Ktor API.
+
+### 6.5 Raw SQL
+
+```kotlin
+val top = db.query(
+    "SELECT name, balance FROM players WHERE balance > ? ORDER BY balance DESC LIMIT ?",
+    1000L, 10
+).map { Account2(it.string("name"), it.long("balance")) }.toList()
+
+val changed = db.execute(
+    "UPDATE players SET balance = balance + ? WHERE id = ?",
+    500L, playerId
+)
+```
+
+- Value luôn đi qua `?` và bind bằng `PreparedStatement`. Kiểu hỗ trợ: các kiểu trong bảng type ở mục 9; kiểu khác bị từ chối rõ ràng.
+- Không nối raw user input vào SQL. Identifier không thể bind; nếu cần identifier động, dùng API quote của dialect.
+- `db.query` đi qua reader lane, `db.execute` đi qua writer lane. Trong transaction, mọi thứ đi qua writer connection của transaction đó.
+- `Row` từ raw SQL truy cập theo tên cột (`string`, `long`, `uuid`, `instant`...), có null-safe variant. Raw SQL không được typed-check.
+- Dùng raw SQL khi query cần join, aggregation, CTE hoặc hàm đặc thù SQLite, trước khi DSL hỗ trợ.
+
+## 7. Kotlin language design
+
+### Generics và nullability
+
+```kotlin
+interface SqlType<T> // codec contract
+class Column<T>(val name: String, val owner: Table, val type: SqlType<T>) : Expression<T>
+interface Expression<T>
+fun <T> AssignmentScope.set(column: Column<T>, value: T)
+```
+
+`Column<Long>` không nhận String hoặc null. `nullable()` chuyển builder thành nullable typed builder và codec phù hợp. Không dùng `Any?` trong public assignment API. Type erasure chỉ xuất hiện ở internal heterogeneous binding list, được encapsulate bằng typed binding object.
+
+### Column ownership
+
+`this[Players.id] = x` chỉ kiểm tra được kiểu giá trị ở compile-time, không kiểm tra được column có thuộc table đang thao tác hay không. MVP **validate ở lúc build query** (trước khi có I/O): column trong assignment, predicate, orderBy phải thuộc table của `BoundTable` (hoặc table được join sau này), sai thì ném lỗi rõ. Không dùng phantom type `Column<T, Tbl>` để chặn lúc compile vì làm API ồn hơn nhiều; xem ADR. Mỗi DSL entry có test cho trường hợp column sai table.
+
+### DSL, extensions và operators
+
+Dùng lambda with receiver cho schema/query builder; `@DslMarker` ngăn truy cập nhầm receiver. Extension infix `eq`, `gt`, `gte`, `lt`, `lte`, `like`, `inList`, `and`, `or`; overload `plus`/`minus` cho numeric expression có kiểu tương thích. Kotlin `==` không thể tạo SQL predicate vì trả Boolean; không cố overload semantics đó. `isNull()`/`isNotNull()` rõ ràng thay cho `eq null`. SQL NULL có three-valued logic, không đồng nhất Kotlin Boolean.
+
+### Các tính năng khác
+
+Value class cho `AccountId` hoặc typed identifiers khi có codec; sealed interface cho AST nội bộ; reified generics cho convenience API, không phụ thuộc vào chúng để suy ra mọi SQL type; context parameters có thể dùng cho transaction scope nếu compiler baseline ổn định. MVP ưu tiên explicit receiver và CoroutineContext, tránh phụ thuộc experimental feature không cần thiết.
+
+## 8. Query model và compiler
+
+AST được giữ nhỏ vì typed DSL chỉ phủ CRUD phổ biến:
+
+```text
+And
+├── GreaterThan
+│   ├── Column(players.balance)
+│   └── Parameter(1000L)
+└── Equal
+    ├── Column(players.name)
+    └── Parameter("Steve")
+```
+
+```sql
+WHERE ("players"."balance" > ?) AND ("players"."name" = ?)
+```
+
+Bindings: `[1000L, "Steve"]` theo thứ tự placeholder.
+
+**Node MVP:** ColumnRef, Parameter, Literal (chỉ internal trusted constant), Comparison, Logical, NullCheck, InList, Like, Arithmetic (cho `set`). **Statement MVP:** Select, Insert (kèm ignore/upsert), Update, Delete, và DDL create/drop. **Sau MVP:** Function, Alias, Join, aggregation, subquery. Nhu cầu nằm ngoài danh sách này đi qua raw SQL, không mở rộng AST theo phản xạ.
+
+Parenthesize expression để bảo toàn precedence. Query builder mutable chỉ tồn tại trong DSL scope; build trả immutable snapshot.
+
+```kotlin
+data class CompiledStatement(
+    val sql: String,
+    val bindings: List<Binding<*>>
+)
+```
+
+Identifier không bind được qua JDBC placeholder: validate và quote theo dialect, không nối raw user input vào SQL. Value luôn bind bằng PreparedStatement. Không log secret hoặc raw player data mặc định.
+
+Terminal operations: `toList`, `firstOrNull`, `singleOrNull`, `count`, `exists`, `compile`; `asFlow` nằm ở mục 12. `compile` pure, dùng để debug và test. `count` và `exists` có semantics riêng; MVP giới hạn query shape thay vì rewrite sai. `firstOrNull` giới hạn tối đa một row; `singleOrNull` phát hiện nhiều row theo contract đã chọn.
+
+## 9. Dialect và type system
+
+```kotlin
+interface Dialect {
+    val capabilities: DialectCapabilities
+    fun compile(statement: Statement): CompiledStatement
+    fun quote(identifier: Identifier): String
+}
+```
+
+Hiện chỉ có `SqliteDialect`; interface tồn tại để giữ ranh giới, không phải để thiết kế cho dialect chưa có. Dialect chịu trách nhiệm quoting, SQL syntax, DDL, generated keys, upsert, pagination, type affinity và capability checks (phiên bản SQLite hỗ trợ `RETURNING`, upsert). Không giả định SQLite, MariaDB và PostgreSQL có cùng semantics.
+
+| Kotlin | SQLite representation đề xuất |
+|---|---|
+| Int / Long | INTEGER |
+| Boolean | INTEGER 0/1 |
+| String | TEXT |
+| UUID | TEXT canonical (mặc định, dễ debug); `uuidBinary()` BLOB 16 byte là codec tùy chọn |
+| Instant | INTEGER epoch milliseconds |
+| Double | REAL |
+| ByteArray | BLOB |
+| BigDecimal | Codec explicit; không mặc định REAL cho tiền |
+
+SQLite không enforce VARCHAR length như một số engine khác; nếu cần guarantee, thêm CHECK constraint hoặc validate explicit. Instant precision (millisecond) phải được document. Economy dùng Long theo đơn vị nhỏ nhất; kiểm tra overflow. Codec custom gồm bind, read, SQL type mapping, nullable handling. Test round-trip cho từng type, boundary và NULL.
+
+## 10. Coroutine runtime và chiến lược connection SQLite
+
+JDBC là blocking. `suspend` không biến JDBC thành non-blocking. SQLite chỉ có **một writer tại một thời điểm**, nên tăng parallelism cho write không giúp gì, còn đọc song song được nhờ WAL. Thiết kế dựa trên hai lane:
+
+```text
+Writer lane : 1 connection, Mutex (FIFO), dispatcher limitedParallelism(1)
+Reader lane : N connections, Semaphore(N), dispatcher limitedParallelism(N)
+```
+
+**Quy tắc định tuyến:**
+
+| Operation | Lane |
+|---|---|
+| Insert/update/delete/DDL đơn lẻ (autocommit) | Writer |
+| `db.transaction { }` (kể cả phần đọc trong đó) | Writer connection của transaction đó |
+| Select/`db.query` đứng riêng | Reader |
+| `db.readTransaction { }` (nhiều đọc cần snapshot nhất quán) | Reader, giữ một connection xuyên suốt |
+
+**Cấu hình connection (mỗi connection, qua init hook):**
+
+- `PRAGMA foreign_keys=ON`: SQLite mặc định tắt và áp dụng riêng từng connection.
+- `busy_timeout`: áp dụng riêng từng connection, bảo vệ khi có process khác (công cụ ngoài, instance khác) cùng ghi file.
+- `journal_mode=WAL`; `synchronous` là option cần đo, không đặt bừa.
+- Write transaction mở bằng `BEGIN IMMEDIATE` để tránh lỗi lock upgrade khi đọc trước ghi. sqlite-jdbc có cấu hình transaction mode; xác minh cách dùng khi implement.
+
+`wal = false` (ví dụ file nằm trên network filesystem): bỏ reader lane, mọi operation đi qua writer connection duy nhất.
+
+**Hệ quả:**
+
+- Chờ writer lock là suspend (Mutex của coroutines là FIFO và cancel-safe), không giữ thread. Nhiều coroutine cùng ghi chỉ xếp hàng.
+- `Dispatchers.IO.limitedParallelism(n)` vẫn chỉ là giới hạn thread. Số connection thực tế do lane quyết định.
+- Không dùng GlobalScope, không `runBlocking` trong public API. Dispatcher có thể inject (test, Folia).
+- Không dùng HikariCP cho SQLite. HikariCP chỉ xét khi có dialect server-based.
+- Hỗ trợ một process; nhiều process ghi cùng file là best-effort qua `busy_timeout`.
+
+**Execution pipeline:**
+
+1. Kiểm tra database lifecycle và transaction context.
+2. Compile query nếu cần; kiểm tra cancellation.
+3. Chọn lane; acquire writer Mutex hoặc reader permit (có acquisition timeout), trừ khi đang ở trong transaction.
+4. Tạo PreparedStatement, bind typed parameters, cấu hình timeout nếu driver hỗ trợ.
+5. Execute và materialize result.
+6. Đóng ResultSet, Statement, release lane trong finally.
+7. Propagate cancellation/error về caller.
+
+Structured concurrency: operation thuộc coroutine của caller; library-owned scope chỉ dùng cho lifecycle/background task có owner rõ ràng. Cancellation có thể yêu cầu `Statement.cancel` nếu driver hỗ trợ, nhưng không đảm bảo interrupt ngay. Không trả connection về lane khi driver còn đang chạy. Cleanup/rollback cần bounded non-cancellable cleanup; không bọc toàn bộ query bằng NonCancellable. Không nuốt `CancellationException`.
+
+Timeout ở coroutine không đảm bảo query database đã dừng. Phân biệt acquisition timeout, query timeout, transaction timeout. Đo elapsed time bằng monotonic clock. WAL không phải giải pháp cho mọi lock: reader dài hạn vẫn có thể cản checkpoint; cần test.
+
+## 11. Transaction semantics
+
+```kotlin
+db.transaction {
+    players.update {
+        set(Players.balance, Players.balance - amount)
+        where { (Players.id eq sender) and (Players.balance gte amount) }
+    }.requireAffectedRows(1)
+    players.update {
+        set(Players.balance, Players.balance + amount)
+        where { Players.id eq receiver }
+    }.requireAffectedRows(1)
+}
+```
+
+Validate amount > 0, sender != receiver, overflow và account existence ở domain layer. Ledger insert phải nằm trong cùng transaction. Không read balance rồi write absolute value ngoài transaction. Atomic conditional update tránh lost update trong use case debit.
+
+Transaction giữ đúng một connection (writer connection), `autoCommit=false`, commit khi block thành công, rollback khi exception/cancellation trước commit. Restore connection state trước release. Nếu commit báo lỗi hoặc cancellation xảy ra quanh commit, outcome có thể không xác định; không tự retry giao dịch tiền. Dùng transaction ID/idempotency key ở domain khi cần reconciliation.
+
+Transaction context gắn database identity và connection vào `CoroutineContext`. Không dùng ThreadLocal thuần vì coroutine có thể đổi thread. MVP cấm concurrent queries trên cùng transaction connection, kể cả child coroutine; enforce bằng guard hoặc explicit transaction receiver. Nested transaction MVP từ chối; savepoint là feature sau, không giả vờ nested commit độc lập. Gọi `db.transaction` trong một transaction đang chạy của cùng database là lỗi, không phải deadlock chờ Mutex. Cross-database transaction không atomic và phải explicit. Isolation level là capability của driver/dialect; không hứa serializable nếu engine không hỗ trợ.
+
+Ghi quan trọng không nên phụ thuộc vào cancellation của request hay event handler; chạy ở scope có owner rõ (scope của application/plugin) thay vì bọc `NonCancellable` toàn bộ.
+
+## 12. Streaming và pagination
+
+MVP không có streaming. Truy vấn lớn dùng pagination (`limit/offset`, hoặc keyset trong raw SQL). Sau MVP:
+
+```kotlin
+players.select {
+    where { Players.balance gt 1000L }
+}.asFlow().collect { row ->
+    println(row[Players.name])
+}
+```
+
+Cold Flow: mỗi collection chạy query mới. Resource được acquire khi collect và release khi hoàn tất, lỗi hoặc cancellation. Không emit ResultSet-backed row. Backpressure mặc định; không unbounded buffer. Giữ reader connection suốt thời gian collect nên slow collector chiếm một reader permit: document tradeoff. Streaming trong transaction bị cấm cho đến khi contract được kiểm thử. Driver có thể buffer toàn bộ result; không hứa streaming vật lý.
+
+## 13. Schema và migration
+
+Cách tiếp cận tối giản, thay cho schema diff tự động của v0.1:
+
+```kotlin
+val migrations = migrations {
+    version(1) { execute("CREATE TABLE players (...)") }
+    version(2) { execute("ALTER TABLE players ADD COLUMN last_seen INTEGER") }
+}
+db.migrate(migrations)
+```
+
+- Version lưu bằng `PRAGMA user_version`. Migration là danh sách có thứ tự, forward-only, viết tay (SQL hoặc Kotlin block).
+- Mỗi migration chạy trong một write transaction; lỗi thì rollback và dừng. DDL của SQLite có thể nằm trong transaction, nhưng báo rõ nếu một bước không rollback được.
+- `migrate` gọi tường minh khi startup, không tự chạy khi tạo Table object. Version trong database cao hơn code biết là lỗi, không tự hạ.
+- Không destructive tự động; migration phá dữ liệu (drop column/table) phải do tác giả viết ra và có backup trước khi chạy.
+- SQLite ALTER TABLE bị hạn chế: một số thay đổi cần rebuild table (tạo bảng mới, copy, drop, rename). Viết trong migration thủ công, có integration test cho dữ liệu, index, foreign key.
+- Single-process là giả định. Checksum, migration lock và plan preview chỉ xét lại khi có nhu cầu thực tế (nhiều instance chia sẻ một database).
+- **Sau này, tùy chọn:** `db.schema.inspect()` chỉ đọc và báo drift giữa Table đã khai báo với database thực tế. Chỉ báo cáo, không tự sửa.
+
+## 14. Error model và observability
+
+Exception hierarchy đề xuất: `DatabaseException`, `DatabaseClosed`, `ConnectionFailure`, `QueryFailure`, `ConstraintViolation`, `SchemaMismatch`, `UnsupportedCapability`, `TransactionFailure`, `MissingColumn`, `LockTimeout` (acquisition timeout), `InvalidQuery` (ví dụ column sai table, update không predicate). Preserve cause/SQLState/vendor code; không expose password hoặc bound sensitive value. `CancellationException` không wrap thành `DatabaseException`. Affected rows = 0 là kết quả bình thường trừ khi consumer yêu cầu invariant.
+
+Logging hook: query fingerprint, duration, operation kind, lane, affected rows, failure class, và cảnh báo slow query theo ngưỡng cấu hình. Metrics: active operations, writer queue length, reader wait, execution latency, rollback count. Debug compile output có SQL placeholder và optional redacted bindings. Không thêm telemetry external mặc định.
+
+## 15. Tích hợp consumer
+
+Core không import Bukkit, Kord hay Ktor. Consumer sở hữu database lifecycle và coroutine scope. Adapter hoặc ví dụ tích hợp nằm trong `examples/`, không nằm trong core. `Database` là object thường, truyền được qua DI (như Koin) mà không cần thư viện phụ thuộc DI.
+
+### 15.1 Bukkit/Paper/Folia
+
+Mở database trong startup workflow phù hợp, không nhận command cần DB trước readiness. Khi disable: ngừng nhận operation, cancel/drain plugin scope, đóng database theo lifecycle đã định. Không block tick thread chờ I/O dài.
+
+Sau khi query hoàn tất, mọi thao tác world/entity/player phải quay về scheduler phù hợp Paper/Folia. Không giả định continuation tự trở về region thread. Adapter scheduler thuộc plugin ecosystem, không thuộc database core. Snapshot UUID/name/location trên thread hợp lệ trước khi gửi DB operation. Không giữ Player reference trong long-running query.
+
+Use cases: Homes (UUID + name + world + coordinates), TPA (in-memory request state; DB chỉ khi cần persistence), Back (location history), RTP (cooldown persistence tùy nhu cầu), Economy (accounts + immutable ledger). Không ép mọi gameplay state vào database.
+
+### 15.2 Kord
+
+Event handler của Kord là coroutine nên gọi thẳng suspend API. Discord yêu cầu phản hồi interaction trong thời gian ngắn (khoảng 3 giây); thao tác DB có thể chậm thì defer phản hồi trước rồi mới query. Dùng scope của bot làm owner; đóng database khi bot shutdown. Use cases: cấu hình theo guild, level/XP người dùng, lịch nhắc.
+
+### 15.3 Ktor
+
+Mở database ở application startup, đóng khi application stop (hook vào lifecycle event của Ktor). Handler chạy trong coroutine của request nên bị cancel theo request; ghi quan trọng cần chạy ở scope của application như đã nói ở mục 11. Reader lane phục vụ các GET song song; ghi xếp hàng qua writer lane.
+
+## 16. Repository, dependencies và phân phối
+
+```text
+kotlin-database/
+  src/main/kotlin/.../
+    schema/     # Table, Column, SqlType, constraints
+    query/      # Expression, Predicate, Statement, compiler contracts
+    runtime/    # lanes, lifecycle, transactions
+    jdbc/       # JDBC adapter, connection init
+    sqlite/     # SqliteDialect, SQLite config
+  src/test/ ...
+  integration-tests/
+  examples/     # bukkit, kord, ktor
+  docs/
+  settings.gradle.kts
+```
+
+Bắt đầu single Gradle module với package boundaries; tách module chỉ khi code đủ lớn. Không cần publish Maven Central; dùng composite build hoặc `mavenLocal`, pin version để reproducible. Dependency direction: schema/query <- runtime <- jdbc; sqlite phụ thuộc schema/query. Kotlin stdlib + kotlinx.coroutines là nền tảng, SQLite JDBC driver ở runtime. Không pin version trong design document khi chưa kiểm tra môi trường build.
+
+**Cần xác minh khi tích hợp Bukkit** (không giả định):
+
+- Thư viện không nằm trên Maven Central nên không nạp được qua cơ chế `libraries` của plugin loader; phải shade, và nên relocate kotlin/kotlinx.coroutines để tránh conflict giữa các plugin.
+- Không relocate package của sqlite-jdbc vì native library gắn với tên class (JNI). Kiểm tra xem server đã bundle sqlite driver chưa, rồi quyết định shade hay dùng driver có sẵn.
+
+## 17. Testing strategy
+
+- Unit: AST, SQL rendering, placeholder ordering, identifier quoting, DSL validation, column ownership validation, immutable query reuse.
+- Compile-time: negative tests cho wrong type, null assignment, invalid expression; Kotlin compile-testing nếu phù hợp toolchain.
+- Integration: SQLite temporary file, CRUD, defaults, constraints, codec round-trip, upsert/insertOrIgnore/batch insert, raw SQL, migration (`user_version`).
+- Connection config: `foreign_keys` thực sự enforce trên mọi connection (writer và từng reader); init hook chạy cho mọi connection.
+- Lanes: đọc song song khi đang ghi (WAL); reader thấy dữ liệu đã commit sau khi write trả về; writer queue FIFO; cancel khi đang chờ writer lock không rò permit; `LockTimeout` đúng; `SQLITE_BUSY` từ connection ngoài được xử lý theo `busy_timeout`; `wal = false` chạy đúng qua một connection.
+- Transaction: commit, rollback, cancellation, failed second operation, nested rejection, concurrent access rejection, connection state restoration, `BEGIN IMMEDIATE`.
+- Concurrency: concurrent debit không âm balance; tổng tiền bảo toàn; ledger consistent; test overflow.
+- Resource: statement/result set đóng khi lỗi, cancellation, close during query, không rò connection hoặc permit.
+- Security/correctness: values chứa quote, identifier edge case, SQL injection regression (cả DSL lẫn raw SQL), accidental full-table mutation.
+- Performance: đo p50/p95/p99, throughput, allocation và wait time; so sánh raw JDBC baseline cùng dataset. Không claim nhanh hơn thư viện khác khi chưa benchmark.
+
+Test SQLite file-based thay vì chỉ `:memory:` vì mỗi connection in-memory có thể là database riêng, mà thiết kế này dùng nhiều connection. Dùng real driver cho transaction/cancellation/lane test; mock không đủ để chứng minh driver semantics.
+
+## 18. Roadmap và acceptance criteria
+
+| Phase | Deliverable | Điều kiện hoàn thành |
+|---|---|---|
+| 0 | Spike ~300 dòng + ADR | Table/Column/insert/select ra SQL; viết thử Homes bằng nó; xác nhận DSL và type inference ổn, hoặc quyết định dừng |
+| 1 | Schema + typed AST | Compile-time type tests, deterministic SQL, ownership validation |
+| 2 | SQLite runtime | Writer/reader lane, init hook, CRUD, upsert, raw SQL, lifecycle, cleanup |
+| 3 | Transactions | Rollback, concurrency, cancellation, lane integration tests |
+| 4 | Adoption | Homes + economy (Bukkit), một Kord bot, một Ktor service chạy ổn |
+| 5 | Migration | `user_version` migration, rebuild-table có test |
+| 6 | Advanced | Join, aggregation, pagination, Flow, custom codecs, drift check |
+| 7 | Extra dialect | Chỉ thêm khi project thực sự cần |
+
+MVP release gate: không SQL injection qua value API và raw SQL parameter; không blocking JDBC trên caller tick thread; `foreign_keys` bật trên mọi connection; transaction rollback được test; lane concurrency được test; no leaked resources; schema và query immutable sau build; CRUD + upsert chạy trên SQLite thật; API đủ dùng cho ít nhất một plugin. Không cần hoàn thiện toàn bộ roadmap trước khi sử dụng.
+
+## 19. ADR đề xuất
+
+| Decision | Rationale | Tradeoff |
+|---|---|---|
+| Wrapper mỏng, không full query builder | Phù hợp mục tiêu dùng cá nhân; agent giữ API nhất quán dễ hơn | Truy vấn phức tạp phải viết raw SQL |
+| Raw SQL là API chính thức | Lối ra rõ ràng khi DSL chưa đủ | Không typed-check |
+| JDBC trước | Driver ecosystem trưởng thành | Blocking I/O, cancellation hạn chế |
+| SQLite trước, WAL, 1 writer + N reader | Khớp mô hình single-writer; đọc song song | Cấu hình connection phức tạp hơn một connection |
+| Không dùng HikariCP cho SQLite | Pool chung không hợp với single-writer | Tự viết lane nhỏ |
+| BoundTable tách Table | Không global connection | Thêm một object layer |
+| Validate column ownership lúc build query | API gọn, không thêm generic noise | Lỗi lúc runtime (trước I/O) thay vì compile-time |
+| Immutable AST | Reuse, test, concurrency | Allocation và compiler complexity |
+| Explicit I/O | Dễ dự đoán performance | Terminal operation dài hơn |
+| No ORM | Giảm magic và scope | Mapping thủ công |
+| CoroutineContext transaction | Không phụ thuộc thread | Cần guard child concurrency |
+| `user_version` migration thay schema diff | Đủ cho dùng cá nhân, rủi ro thấp | Viết migration thủ công |
+| Core không phụ thuộc framework | Dùng chung cho Bukkit/Kord/Ktor | Adapter nằm ở consumer hoặc examples |
+
+Các quyết định này là đề xuất, chưa phải yêu cầu đã được tác giả xác nhận. Cần revisit khi prototype cung cấp bằng chứng thực tế.
+
+## 20. Hướng dẫn cho coding agent
+
+Đọc tài liệu này như design intent, không coi snippet là API đã tồn tại. Trước khi code, kiểm tra Kotlin/Gradle/JDK versions, existing repository và tests.
+
+- Implement vertical slice nhỏ: schema -> AST -> compiler -> JDBC -> integration test. Mỗi task là một slice kèm test.
+- Không tạo hàng chục abstraction rỗng, không tự thêm ORM, không mở rộng AST ngoài danh sách MVP ở mục 8; nhu cầu đó đi qua raw SQL.
+- Giữ public API idiomatic Kotlin; không dùng `runBlocking`/`GlobalScope`; không swallow cancellation; không nối value vào SQL; không auto-run destructive DDL.
+- Core không import Bukkit/Kord/Ktor; thư viện đó chỉ xuất hiện trong `examples/`.
+- Mỗi thay đổi transaction, lane hoặc lifecycle phải có test failure path.
+- Không mock driver để chứng minh transaction/cancellation/lane.
+- Gặp quyết định chưa chốt: ghi vào Open questions hoặc ADR, không tự quyết định ngầm. Nếu cần đổi API concept vì type inference hoặc DSL receiver conflict, ghi ADR ngắn và cập nhật examples.
+- Các điểm đánh dấu "cần xác minh" (sqlite-jdbc transaction mode, shading, phiên bản SQLite) phải kiểm chứng bằng thực nghiệm, không suy đoán.
+- Không tự claim Folia compatibility nếu chưa test integration.
+
+## 21. Open questions
+
+**Đã chốt ở v0.2 (đề xuất, xem ADR):** SQLite connection strategy (WAL, 1 writer, N reader); raw SQL có trong MVP; nested transaction bị từ chối; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP.
+
+**Còn mở:** tên project; Kotlin version và context parameters baseline; số reader mặc định và `synchronous` pragma (cần đo); cách bật `BEGIN IMMEDIATE` qua sqlite-jdbc; shading/relocation chi tiết cho Bukkit; supported type precision; Java 21 baseline có phù hợp mọi consumer không (đặc biệt Kord/Ktor); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
+
+## 22. Definition of success
+
+Tác giả có thể viết plugin, bot hoặc service Kotlin mới mà không phải lặp JDBC boilerplate, không tự quản lý dispatcher/connection cho từng query, và vẫn hiểu rõ SQL được sinh ra, transaction boundaries và chi phí I/O. Thư viện phải dễ sửa bởi chính tác giả (hoặc agent làm theo tài liệu này), đủ tin cậy cho dữ liệu server, và có API khiến việc viết Kotlin trở nên tự nhiên. Thành công không đo bằng GitHub stars mà bằng mức độ hữu ích trong các project thực tế.
