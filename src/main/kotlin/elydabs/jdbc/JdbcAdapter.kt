@@ -202,17 +202,67 @@ internal object JdbcAdapter {
         cancelSlot: StatementCancelSlot? = null,
     ): List<RawRow> = withPreparedStatement(connection, compiled, queryTimeout, cancelSlot) { ps ->
         ps.executeQuery().use { rs ->
-            val meta = rs.metaData
-            val colCount = meta.columnCount
             val rows = mutableListOf<RawRow>()
             while (rs.next()) {
-                val map = LinkedHashMap<String, Any?>(colCount)
-                for (i in 1..colCount) {
-                    map[meta.getColumnLabel(i)] = rs.getObject(i)
-                }
-                rows += RawRow(map)
+                rows += materializeRawRow(rs)
             }
             rows
+        }
+    }
+
+    internal fun materializeRawRow(rs: java.sql.ResultSet): RawRow {
+        val meta = rs.metaData
+        val colCount = meta.columnCount
+        val map = LinkedHashMap<String, Any?>(colCount)
+        for (i in 1..colCount) {
+            map[meta.getColumnLabel(i)] = rs.getObject(i)
+        }
+        return RawRow(map)
+    }
+
+    internal fun openStreamingQuery(
+        connection: Connection,
+        compiled: CompiledStatement,
+        cancelSlot: StatementCancelSlot,
+    ): Pair<PreparedStatement, java.sql.ResultSet> {
+        if (cancelSlot.isCancelled) {
+            throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
+        }
+        var ps: PreparedStatement? = null
+        try {
+            ps = connection.prepareStatement(compiled.sql)
+            configureAndBind(ps, compiled.bindings)
+            if (!cancelSlot.attach(ps)) {
+                runCatching { ps.close() }
+                throw kotlinx.coroutines.CancellationException("Query cancelled before execution")
+            }
+            val rs = ps.executeQuery()
+            return ps to rs
+        } catch (e: SQLException) {
+            cancelSlot.detach()
+            runCatching { ps?.close() }
+            if (cancelSlot.isCancelled) throw kotlinx.coroutines.CancellationException("Query cancelled", e)
+            throw mapSqlException(e, "query")
+        } catch (t: Throwable) {
+            cancelSlot.detach()
+            runCatching { ps?.close() }
+            throw t
+        }
+    }
+
+    internal fun <T> fetchNextStreamingRow(
+        rs: java.sql.ResultSet,
+        cancelSlot: StatementCancelSlot,
+        reader: (java.sql.ResultSet) -> T,
+    ): T? {
+        if (cancelSlot.isCancelled) {
+            throw kotlinx.coroutines.CancellationException("Stream cancelled")
+        }
+        return try {
+            if (rs.next()) reader(rs) else null
+        } catch (e: SQLException) {
+            if (cancelSlot.isCancelled) throw kotlinx.coroutines.CancellationException("Stream cancelled", e)
+            throw mapSqlException(e, "query")
         }
     }
 

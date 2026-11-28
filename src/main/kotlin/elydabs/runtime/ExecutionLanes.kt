@@ -48,6 +48,15 @@ internal class ExecutionLanes(
     val availableReaderPermits: Int get() = readerSemaphore?.availablePermits ?: 0
     val totalConnections: Int get() = 1 + readerConnections.size
     val hasDedicatedReaders: Boolean get() = readerDispatcher != null
+    val readerExecutionDispatcher: CoroutineDispatcher get() = readerDispatcher ?: writerDispatcher
+
+    fun registerActiveSlot(slot: StatementCancelSlot) {
+        activeSlots.add(slot)
+    }
+
+    fun unregisterActiveSlot(slot: StatementCancelSlot) {
+        activeSlots.remove(slot)
+    }
 
     suspend fun <R> withWriter(block: (Connection, StatementCancelSlot) -> R): R =
         withWriterConnection { conn -> runOnLane(writerDispatcher, conn, enforceReadOnly = false, block = block) }

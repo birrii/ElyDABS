@@ -34,10 +34,14 @@ import elydabs.query.compileRawSql
 import elydabs.schema.Column
 import elydabs.schema.Table
 import elydabs.sqlite.SqliteDialect
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.sql.Connection
@@ -117,6 +121,8 @@ class Query<R> internal constructor(
     }
 
     suspend fun exists(): Boolean = firstOrNull() != null
+
+    fun asFlow(): Flow<R> = db.streamSelect(statement, mapper)
 }
 
 class RawQuery<R> internal constructor(
@@ -138,6 +144,8 @@ class RawQuery<R> internal constructor(
         if (rows.size > 1) throw InvalidQueryException("Expected at most 1 row from raw query, got ${rows.size}")
         return rows.firstOrNull()
     }
+
+    fun asFlow(): Flow<R> = db.streamRawQuery(compiled, mapper)
 }
 
 class BoundTable<T : Table> internal constructor(
@@ -882,6 +890,92 @@ class Database internal constructor(val config: DatabaseConfig) {
         runTracked(isWrite = false) { conn, stmtRef ->
             JdbcAdapter.executeQueryRaw(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
+
+    internal fun <R> streamSelect(statement: SelectStatement, mapper: (Row) -> R): Flow<R> =
+        streamRows(
+            compile = { dialect.compile(statement) },
+            materialize = { rs -> JdbcAdapter.materializeRow(rs, statement.projections) },
+            mapper = mapper,
+        )
+
+    internal fun <R> streamRawQuery(compiled: CompiledStatement, mapper: (RawRow) -> R): Flow<R> =
+        streamRows(
+            compile = { compiled },
+            materialize = { rs -> JdbcAdapter.materializeRawRow(rs) },
+            mapper = mapper,
+        )
+
+    private fun <S, R> streamRows(
+        compile: () -> CompiledStatement,
+        materialize: (java.sql.ResultSet) -> S,
+        mapper: (S) -> R,
+    ): Flow<R> = flow {
+        currentCoroutineContext().ensureActive()
+        val existingTx = currentCoroutineContext()[TransactionContext]?.get(this@Database)
+        if (existingTx != null) {
+            if (!existingTx.isActive) {
+                throw TransactionFailureException("Transaction is no longer active")
+            }
+            throw TransactionFailureException("asFlow() is not supported inside a transaction or readTransaction")
+        }
+        val activeLanes = requireOpenLanes()
+        inFlight.incrementAndGet()
+        try {
+            if (_state.get() != DatabaseState.OPEN) {
+                throw DatabaseClosedException("Database is ${_state.get()}")
+            }
+            val compiled = compile()
+            activeLanes.withReaderConnection { conn ->
+                val disp = activeLanes.readerExecutionDispatcher
+                val enforceReadOnly = !activeLanes.hasDedicatedReaders
+                val slot = StatementCancelSlot()
+                activeLanes.registerActiveSlot(slot)
+                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                    if (cause is CancellationException) {
+                        slot.cancel()
+                    }
+                }
+                var queryOnlyEnabled = false
+                var ps: java.sql.PreparedStatement? = null
+                var rs: java.sql.ResultSet? = null
+                try {
+                    val opened = withContext(disp) {
+                        if (enforceReadOnly) {
+                            conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
+                            queryOnlyEnabled = true
+                        }
+                        JdbcAdapter.openStreamingQuery(conn, compiled, slot)
+                    }
+                    ps = opened.first
+                    rs = opened.second
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val snapshot = withContext(disp) {
+                            JdbcAdapter.fetchNextStreamingRow(rs, slot, materialize)
+                        } ?: break
+                        emit(mapper(snapshot))
+                    }
+                } finally {
+                    cancelHandle.dispose()
+                    activeLanes.unregisterActiveSlot(slot)
+                    withContext(NonCancellable + disp) {
+                        slot.detach()
+                        runCatching { rs?.close() }
+                        runCatching { ps?.close() }
+                        if (queryOnlyEnabled) {
+                            runCatching {
+                                conn.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
+                drained.get()?.complete(Unit)
+            }
+        }
+    }
 
     internal suspend fun <R> runOnWriterForTest(block: (Connection, StatementCancelSlot) -> R): R =
         runTracked(isWrite = true, block = block)
