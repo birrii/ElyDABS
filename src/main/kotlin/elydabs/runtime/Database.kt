@@ -64,6 +64,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import java.util.logging.Level
+import java.util.logging.Logger
 
 fun database(block: DatabaseConfigBuilder.() -> Unit): Database =
     Database(DatabaseConfigBuilder().apply(block).build())
@@ -261,7 +263,13 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     suspend fun open() = openInternal(initHook = null)
 
-    internal suspend fun openInternal(initHook: ((Connection) -> Unit)? = null) {
+    internal suspend fun openInternal(initHook: ((Connection) -> Unit)? = null) =
+        openInternalWithAdapter(initHook = initHook, connectionAdapter = null)
+
+    internal suspend fun openInternalWithAdapter(
+        initHook: ((Connection) -> Unit)? = null,
+        connectionAdapter: ((Connection) -> Connection)? = null,
+    ) {
         currentCoroutineContext().ensureActive()
         if (!_state.compareAndSet(DatabaseState.NEW, DatabaseState.OPENING)) {
             when (_state.get()) {
@@ -275,7 +283,7 @@ class Database internal constructor(val config: DatabaseConfig) {
         val opened = mutableListOf<Connection>()
         try {
             val (dialect, builtLanes) = withContext(config.execution.dispatcher) {
-                val writer = JdbcAdapter.openSqliteConnection(
+                val rawWriter = JdbcAdapter.openSqliteConnection(
                     path = config.sqlite.path,
                     enableWal = config.sqlite.wal,
                     busyTimeout = config.sqlite.busyTimeout,
@@ -283,19 +291,21 @@ class Database internal constructor(val config: DatabaseConfig) {
                     immediateTransactions = true,
                     initHook = initHook,
                 )
+                val writer = connectionAdapter?.invoke(rawWriter) ?: rawWriter
                 opened += writer
                 val version = JdbcAdapter.readSqliteVersion(writer)
                 val resolvedDialect = SqliteDialect.forVersion(version)
 
                 val readers = if (config.sqlite.wal) {
                     List(config.sqlite.readers) {
-                        val reader = JdbcAdapter.openSqliteConnection(
+                        val rawReader = JdbcAdapter.openSqliteConnection(
                             path = config.sqlite.path,
                             enableWal = false, // WAL mode is already enabled on the database file
                             busyTimeout = config.sqlite.busyTimeout,
                             readOnly = true,
                             initHook = initHook,
                         )
+                        val reader = connectionAdapter?.invoke(rawReader) ?: rawReader
                         opened += reader
                         reader
                     }
@@ -311,7 +321,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                     queryTimeout = config.execution.queryTimeout,
                     baseDispatcher = config.execution.dispatcher,
                     reopenConnection = { isWriter ->
-                        JdbcAdapter.openSqliteConnection(
+                        val raw = JdbcAdapter.openSqliteConnection(
                             path = config.sqlite.path,
                             enableWal = if (isWriter) config.sqlite.wal else false,
                             busyTimeout = config.sqlite.busyTimeout,
@@ -319,6 +329,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                             immediateTransactions = isWriter,
                             initHook = initHook,
                         )
+                        connectionAdapter?.invoke(raw) ?: raw
                     },
                     canReopen = { _state.get() == DatabaseState.OPEN },
                     onFatalConnectionFailure = { handleFatalConnectionFailure() },
@@ -574,12 +585,16 @@ class Database internal constructor(val config: DatabaseConfig) {
                 val scope = MigrationScope(this)
                 for (step in pending) {
                     currentCoroutineContext().ensureActive()
+                    if (_state.get() != DatabaseState.OPEN) {
+                        throw DatabaseClosedException("Database is ${_state.get()}")
+                    }
                     if (step.disableForeignKeys) {
                         activeLanes.runOnWriterLane(slot) { c, _ ->
                             c.createStatement().use { it.execute("PRAGMA foreign_keys = OFF") }
                         }
                     }
                     var stepPrimaryFailure: Throwable? = null
+                    var stepCommitted = false
                     try {
                         val txConn = slot.connection
                         activeLanes.runOnWriterLane(slot) { c, _ ->
@@ -636,6 +651,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                                 try {
                                     c.commit()
                                     committed = true
+                                    stepCommitted = true
                                 } catch (e: SQLException) {
                                     throw CommitOutcomeUncertainException(
                                         "Commit failed for migration v${step.version}; outcome may be uncertain: ${e.message}",
@@ -669,7 +685,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                     } finally {
                         if (step.disableForeignKeys) {
                             withContext(NonCancellable) {
-                                restoreForeignKeysOn(activeLanes, slot, stepPrimaryFailure)
+                                restoreForeignKeysOn(activeLanes, slot, stepPrimaryFailure, committed = stepCommitted)
                             }
                         }
                     }
@@ -1075,7 +1091,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                 (cleanupEx as? SQLException)?.sqlState,
                 (cleanupEx as? SQLException)?.errorCode,
             )
-            handleCleanupFailure(activeLanes, slot, wrapped, primaryFailure)
+            handleCleanupFailure(activeLanes, slot, wrapped, primaryFailure, committed = committed)
         }
     }
 
@@ -1083,6 +1099,7 @@ class Database internal constructor(val config: DatabaseConfig) {
         activeLanes: ExecutionLanes,
         slot: ConnectionSlot,
         primaryFailure: Throwable?,
+        committed: Boolean,
     ) {
         try {
             activeLanes.runOnWriterLane(slot) { c, _ ->
@@ -1095,7 +1112,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                 (cleanupEx as? SQLException)?.sqlState,
                 (cleanupEx as? SQLException)?.errorCode,
             )
-            handleCleanupFailure(activeLanes, slot, wrapped, primaryFailure)
+            handleCleanupFailure(activeLanes, slot, wrapped, primaryFailure, committed = committed)
         }
     }
 
@@ -1104,7 +1121,34 @@ class Database internal constructor(val config: DatabaseConfig) {
         slot: ConnectionSlot,
         wrappedCleanup: Throwable,
         primaryFailure: Throwable?,
+        committed: Boolean,
     ) {
+        if (committed) {
+            // Once SQLite COMMIT succeeded, throwing a cleanup error would falsely signal rollback to callers.
+            // Heal/replace the dirty connection silently and record the warning instead.
+            logger.log(
+                Level.WARNING,
+                "Post-commit cleanup failed after SQLite commit succeeded; replacing dirty connection: ${wrappedCleanup.message}",
+                wrappedCleanup,
+            )
+            try {
+                activeLanes.replaceDirtyConnection(slot, wrappedCleanup)
+            } catch (reopenEx: Throwable) {
+                logger.log(
+                    Level.SEVERE,
+                    "Fatal error replacing dirty connection after committed transaction; database closed: ${reopenEx.message}",
+                    reopenEx,
+                )
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(wrappedCleanup)
+                    primaryFailure.addSuppressed(reopenEx)
+                }
+                return
+            }
+            primaryFailure?.addSuppressed(wrappedCleanup)
+            return
+        }
+
         try {
             activeLanes.replaceDirtyConnection(slot, wrappedCleanup)
         } catch (reopenEx: Throwable) {
@@ -1139,5 +1183,6 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     private companion object {
         const val AS_FLOW_BATCH_SIZE = 256
+        private val logger: Logger = Logger.getLogger(Database::class.java.name)
     }
 }
