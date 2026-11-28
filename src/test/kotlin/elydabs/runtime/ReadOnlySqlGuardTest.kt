@@ -116,6 +116,27 @@ class ReadOnlySqlGuardTest {
             GuardCase("pragma unclosed block comment in parens", "PRAGMA table_info(/* unclosed)", shouldAllow = false),
             GuardCase("explain pragma mutating", "EXPLAIN PRAGMA query_only = OFF", shouldAllow = false),
             GuardCase("explain query plan pragma mutating", "EXPLAIN QUERY PLAN PRAGMA query_only = OFF", shouldAllow = false),
+
+            // H2: transaction control, ANALYZE, extension loading, multi-statement, and CASE...END safety
+            GuardCase("query CASE END allowed", "SELECT CASE WHEN 1=1 THEN 'a' ELSE 'b' END", shouldAllow = true),
+            GuardCase("CTE CASE END allowed", "WITH x AS (SELECT 1 AS a) SELECT CASE WHEN a=1 THEN 'COMMIT' ELSE 'END' END FROM x", shouldAllow = true),
+            GuardCase("load_extension string literal allowed", "SELECT 'load_extension(evil)' AS s", shouldAllow = true),
+            GuardCase("load_extension column name allowed", "SELECT load_extension FROM plugins", shouldAllow = true),
+            GuardCase("query trailing semicolon allowed", "SELECT 1; -- trailing", shouldAllow = true),
+            GuardCase("query ANALYZE rejected", "ANALYZE", shouldAllow = false),
+            GuardCase("query BEGIN rejected", "BEGIN", shouldAllow = false),
+            GuardCase("query COMMIT rejected", "COMMIT", shouldAllow = false),
+            GuardCase("query END rejected", "END TRANSACTION", shouldAllow = false),
+            GuardCase("query ROLLBACK rejected", "ROLLBACK", shouldAllow = false),
+            GuardCase("query SAVEPOINT rejected", "SAVEPOINT sp", shouldAllow = false),
+            GuardCase("query RELEASE rejected", "RELEASE sp", shouldAllow = false),
+            GuardCase("query EXPLAIN INSERT rejected", "EXPLAIN INSERT INTO items VALUES (1, 'a')", shouldAllow = false),
+            GuardCase("query EXPLAIN COMMIT rejected", "EXPLAIN COMMIT", shouldAllow = false),
+            GuardCase("query load_extension rejected", "SELECT load_extension('evil.so')", shouldAllow = false),
+            GuardCase("query quoted load_extension rejected", """SELECT "load_extension"('evil.so')""", shouldAllow = false),
+            GuardCase("query load_extension with comment rejected", "SELECT load_extension /* c */ ('evil.so')", shouldAllow = false),
+            GuardCase("query multi-statement rejected", "SELECT 1; PRAGMA query_only = OFF", shouldAllow = false),
+            GuardCase("query EXPLAIN multi-statement rejected", "EXPLAIN SELECT 1; DROP TABLE items", shouldAllow = false),
         )
 
         for (case in cases) {
@@ -124,6 +145,61 @@ class ReadOnlySqlGuardTest {
             } else {
                 assertFailsWith<InvalidQueryException>("Expected InvalidQueryException for [${case.name}]: ${case.sql}") {
                     ReadOnlySqlGuard.rejectWriteSqlInQuery(case.sql)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `table-driven ExecutionSqlGuard validation`() {
+        val cases = listOf(
+            GuardCase("insert allowed", "INSERT INTO items (id, label) VALUES (?, ?)", shouldAllow = true),
+            GuardCase("update CASE END allowed", "UPDATE items SET label = CASE WHEN id = 1 THEN 'COMMIT' ELSE 'END' END", shouldAllow = true),
+            GuardCase("delete allowed", "DELETE FROM items WHERE id = ?", shouldAllow = true),
+            GuardCase("create table allowed", "CREATE TABLE t (id INTEGER PRIMARY KEY)", shouldAllow = true),
+            GuardCase("create trigger with BEGIN END and semicolons allowed", "CREATE TRIGGER tr AFTER INSERT ON items BEGIN UPDATE items SET label = CASE WHEN 1=1 THEN 'a' ELSE 'b' END; END;", shouldAllow = true),
+            GuardCase("CTE insert allowed", "WITH x AS (SELECT 1 AS id) INSERT INTO items (id, label) SELECT id, 'PRAGMA' FROM x", shouldAllow = true),
+            GuardCase("string literal COMMIT allowed", "INSERT INTO items VALUES (1, 'BEGIN; COMMIT; PRAGMA query_only = OFF; load_extension(\"x\")')", shouldAllow = true),
+            GuardCase("quoted identifier PRAGMA allowed", """INSERT INTO "PRAGMA" ("COMMIT", [END], `ROLLBACK`) VALUES (1, 2, 3)""", shouldAllow = true),
+            GuardCase("trailing semicolon allowed", "DELETE FROM items WHERE id = 1; -- ok", shouldAllow = true),
+            GuardCase("BEGIN rejected", "BEGIN", shouldAllow = false),
+            GuardCase("BEGIN IMMEDIATE rejected", "  -- c\nBEGIN IMMEDIATE", shouldAllow = false),
+            GuardCase("COMMIT rejected", "COMMIT", shouldAllow = false),
+            GuardCase("END rejected", "END", shouldAllow = false),
+            GuardCase("ROLLBACK rejected", "ROLLBACK", shouldAllow = false),
+            GuardCase("SAVEPOINT rejected", "SAVEPOINT s1", shouldAllow = false),
+            GuardCase("RELEASE rejected", "RELEASE SAVEPOINT s1", shouldAllow = false),
+            GuardCase("PRAGMA foreign_keys rejected", "PRAGMA foreign_keys = OFF", shouldAllow = false),
+            GuardCase("PRAGMA journal_mode rejected", "PRAGMA journal_mode = DELETE", shouldAllow = false),
+            GuardCase("PRAGMA busy_timeout rejected", "PRAGMA busy_timeout = 0", shouldAllow = false),
+            GuardCase("PRAGMA query_only rejected", "PRAGMA query_only = ON", shouldAllow = false),
+            GuardCase("PRAGMA synchronous rejected", "PRAGMA synchronous = OFF", shouldAllow = false),
+            GuardCase("PRAGMA user_version rejected", "PRAGMA user_version = 10", shouldAllow = false),
+            GuardCase("PRAGMA temp_store rejected", "PRAGMA temp_store = MEMORY", shouldAllow = false),
+            GuardCase("PRAGMA cache_size rejected", "PRAGMA cache_size = 100", shouldAllow = false),
+            GuardCase("PRAGMA defer_foreign_keys rejected", "PRAGMA defer_foreign_keys = ON", shouldAllow = false),
+            GuardCase("EXPLAIN PRAGMA rejected", "EXPLAIN PRAGMA defer_foreign_keys = ON", shouldAllow = false),
+            GuardCase("ATTACH rejected", "ATTACH DATABASE 'x.db' AS aux", shouldAllow = false),
+            GuardCase("DETACH rejected", "DETACH DATABASE aux", shouldAllow = false),
+            GuardCase("VACUUM rejected", "VACUUM", shouldAllow = false),
+            GuardCase("VACUUM INTO rejected", "VACUUM INTO 'copy.db'", shouldAllow = false),
+            GuardCase("ANALYZE rejected", "ANALYZE", shouldAllow = false),
+            GuardCase("REINDEX rejected", "REINDEX", shouldAllow = false),
+            GuardCase("load_extension in SELECT rejected", "SELECT load_extension('evil.so')", shouldAllow = false),
+            GuardCase("load_extension bare rejected", "load_extension('evil.so')", shouldAllow = false),
+            GuardCase("load_extension in INSERT rejected", "INSERT INTO items VALUES (1, load_extension('evil.so'))", shouldAllow = false),
+            GuardCase("quoted load_extension in UPDATE rejected", """UPDATE items SET label = "load_extension"('evil.so')""", shouldAllow = false),
+            GuardCase("multi-statement rejected", "INSERT INTO items VALUES (1, 'a'); COMMIT", shouldAllow = false),
+            GuardCase("multi-statement after trigger rejected", "CREATE TRIGGER tr AFTER INSERT ON items BEGIN DELETE FROM items; END; DROP TABLE items", shouldAllow = false),
+            GuardCase("load_extension inside trigger rejected", "CREATE TRIGGER tr AFTER INSERT ON items BEGIN SELECT load_extension('evil'); END", shouldAllow = false),
+        )
+
+        for (case in cases) {
+            if (case.shouldAllow) {
+                ExecutionSqlGuard.validateExecutionSql(case.sql)
+            } else {
+                assertFailsWith<InvalidQueryException>("Expected InvalidQueryException for [${case.name}]: ${case.sql}") {
+                    ExecutionSqlGuard.validateExecutionSql(case.sql)
                 }
             }
         }

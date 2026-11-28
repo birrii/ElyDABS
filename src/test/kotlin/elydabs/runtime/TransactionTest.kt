@@ -293,7 +293,9 @@ class TransactionTest {
             val ex = assertFailsWith<CommitOutcomeUncertainException> {
                 db.transaction {
                     // Defer FK checking until COMMIT so INSERT succeeds inside block and COMMIT itself fails!
-                    db.execute("PRAGMA defer_foreign_keys = ON")
+                    db.runOnWriterForTest { conn, _ ->
+                        conn.createStatement().use { it.execute("PRAGMA defer_foreign_keys = ON") }
+                    }
                     db.execute("INSERT INTO children (id, parent_id) VALUES (?, ?)", 1, 999)
                 }
             }

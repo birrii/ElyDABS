@@ -611,6 +611,7 @@ class Database internal constructor(val config: DatabaseConfig) {
     }
 
     suspend fun execute(sql: String, vararg params: Any?): Int {
+        ExecutionSqlGuard.validateExecutionSql(sql)
         val compiled = compileRawSql(sql, *params)
         return runTracked(isWrite = true) { conn, stmtRef ->
             JdbcAdapter.executeUpdate(conn, compiled, config.execution.queryTimeout, stmtRef)

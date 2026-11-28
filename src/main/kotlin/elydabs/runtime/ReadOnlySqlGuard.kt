@@ -4,8 +4,13 @@ import elydabs.query.InvalidQueryException
 
 internal object ReadOnlySqlGuard {
 
-    private val WRITE_KEYWORDS = setOf(
-        "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "VACUUM", "REINDEX", "ATTACH", "DETACH",
+    private val WRITE_OR_MAINTENANCE_KEYWORDS = setOf(
+        "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER",
+        "VACUUM", "REINDEX", "ATTACH", "DETACH", "ANALYZE",
+    )
+
+    private val TRANSACTION_CONTROL_KEYWORDS = setOf(
+        "BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE",
     )
 
     private val READONLY_ARG_PRAGMAS = setOf(
@@ -32,14 +37,29 @@ internal object ReadOnlySqlGuard {
         var i = 0
         var parenDepth = 0
         var firstWord: String? = null
+        var inWithCte = false
         val n = sql.length
+
         while (i < n) {
-            i = skipWhitespaceAndComments(sql, i)
+            i = SqlScanner.skipWhitespaceAndComments(sql, i)
             if (i >= n) return
             val ch = sql[i]
             when {
-                ch == '\'' || ch == '"' || ch == '`' -> i = skipQuotedSpan(sql, i)
-                ch == '[' -> i = skipBracketedSpan(sql, i)
+                ch == '\'' -> i = SqlScanner.skipQuotedSpan(sql, i)
+                ch == '"' || ch == '`' -> {
+                    val parsed = SqlScanner.readQuotedIdentifier(sql, i)
+                    if (parsed != null && parsed.first == "LOAD_EXTENSION" && SqlScanner.isOpenParenNext(sql, parsed.second)) {
+                        throw InvalidQueryException("Extension loading ('load_extension') is not allowed in db.query()")
+                    }
+                    i = parsed?.second ?: SqlScanner.skipQuotedSpan(sql, i)
+                }
+                ch == '[' -> {
+                    val parsed = SqlScanner.readBracketedIdentifier(sql, i)
+                    if (parsed != null && parsed.first == "LOAD_EXTENSION" && SqlScanner.isOpenParenNext(sql, parsed.second)) {
+                        throw InvalidQueryException("Extension loading ('load_extension') is not allowed in db.query()")
+                    }
+                    i = parsed?.second ?: SqlScanner.skipBracketedSpan(sql, i)
+                }
                 ch == '(' -> {
                     parenDepth++
                     i++
@@ -48,39 +68,52 @@ internal object ReadOnlySqlGuard {
                     if (parenDepth > 0) parenDepth--
                     i++
                 }
+                ch == ';' && parenDepth == 0 -> {
+                    val tail = SqlScanner.skipWhitespaceAndComments(sql, i + 1)
+                    if (tail < n) {
+                        throw InvalidQueryException("Multiple statements are not allowed in db.query()")
+                    }
+                    return
+                }
                 ch.isLetter() || ch == '_' -> {
                     val start = i
                     while (i < n && (sql[i].isLetterOrDigit() || sql[i] == '_')) i++
                     val word = sql.substring(start, i).uppercase()
+
+                    if (word == "LOAD_EXTENSION" && (firstWord == null || SqlScanner.isOpenParenNext(sql, i))) {
+                        throw InvalidQueryException("Extension loading ('load_extension') is not allowed in db.query()")
+                    }
+
                     if (firstWord == null) {
+                        if (word == "EXPLAIN") {
+                            i = SqlScanner.skipExplainQueryPlan(sql, i)
+                            continue
+                        }
                         firstWord = word
-                        if (word in WRITE_KEYWORDS) {
+                        if (word in WRITE_OR_MAINTENANCE_KEYWORDS) {
                             throw InvalidQueryException("Write SQL ('$word') is not allowed in db.query(); use db.execute()")
+                        }
+                        if (word in TRANSACTION_CONTROL_KEYWORDS) {
+                            throw InvalidQueryException("Transaction control ('$word') is not allowed in db.query(); use db.transaction() or db.readTransaction()")
                         }
                         if (word == "PRAGMA") {
                             validateReadOnlyPragma(sql, i)
                             return
                         }
-                        if (word == "EXPLAIN") {
-                            var afterExplain = skipWhitespaceAndComments(sql, i)
-                            val next = readUnquotedWord(sql, afterExplain)
-                            if (next != null && next.first == "QUERY") {
-                                val afterQuery = skipWhitespaceAndComments(sql, next.second)
-                                val plan = readUnquotedWord(sql, afterQuery)
-                                if (plan != null && plan.first == "PLAN") {
-                                    afterExplain = skipWhitespaceAndComments(sql, plan.second)
-                                }
-                            }
-                            val target = readUnquotedWord(sql, afterExplain)
-                            if (target != null && target.first == "PRAGMA") {
-                                validateReadOnlyPragma(sql, target.second)
-                            }
-                            return
+                        if (word == "WITH") {
+                            inWithCte = true
                         }
-                        if (word != "WITH") return
-                    } else if (parenDepth == 0 && word in WRITE_KEYWORDS) {
-                        if (word == "REPLACE" && isFunctionCallNext(sql, i)) continue
-                        throw InvalidQueryException("Write SQL ('$word') is not allowed in db.query(); use db.execute()")
+                    } else if (inWithCte && parenDepth == 0) {
+                        if (word == "SELECT" || word == "VALUES") {
+                            inWithCte = false
+                        } else if (word in WRITE_OR_MAINTENANCE_KEYWORDS) {
+                            if (word == "REPLACE" && SqlScanner.isOpenParenNext(sql, i)) continue
+                            throw InvalidQueryException("Write SQL ('$word') is not allowed in db.query(); use db.execute()")
+                        } else if (word in TRANSACTION_CONTROL_KEYWORDS && word != "END") {
+                            throw InvalidQueryException("Transaction control ('$word') is not allowed in db.query(); use db.transaction() or db.readTransaction()")
+                        } else if (word == "PRAGMA") {
+                            throw InvalidQueryException("PRAGMA after WITH is not allowed in db.query()")
+                        }
                     }
                 }
                 else -> i++
@@ -90,15 +123,15 @@ internal object ReadOnlySqlGuard {
 
     private fun validateReadOnlyPragma(sql: String, startIndex: Int) {
         val n = sql.length
-        var i = skipWhitespaceAndComments(sql, startIndex)
-        val (firstName, afterFirst) = readPragmaIdentifier(sql, i)
+        var i = SqlScanner.skipWhitespaceAndComments(sql, startIndex)
+        val (firstName, afterFirst) = SqlScanner.readPragmaIdentifier(sql, i)
             ?: throw InvalidQueryException("Malformed or mutating PRAGMA is not allowed in db.query(); use db.execute()")
-        i = skipWhitespaceAndComments(sql, afterFirst)
+        i = SqlScanner.skipWhitespaceAndComments(sql, afterFirst)
         val pragmaName = if (i < n && sql[i] == '.') {
-            i = skipWhitespaceAndComments(sql, i + 1)
-            val (secondName, afterSecond) = readPragmaIdentifier(sql, i)
+            i = SqlScanner.skipWhitespaceAndComments(sql, i + 1)
+            val (secondName, afterSecond) = SqlScanner.readPragmaIdentifier(sql, i)
                 ?: throw InvalidQueryException("Malformed or mutating PRAGMA is not allowed in db.query(); use db.execute()")
-            i = skipWhitespaceAndComments(sql, afterSecond)
+            i = SqlScanner.skipWhitespaceAndComments(sql, afterSecond)
             secondName
         } else {
             firstName
@@ -106,47 +139,63 @@ internal object ReadOnlySqlGuard {
 
         if (i >= n) {
             if (pragmaName in NON_READONLY_NOARG_PRAGMAS) {
-                throw InvalidQueryException("Mutating PRAGMA ('$pragmaName') is not allowed in db.query(); use db.execute()")
+                throw InvalidQueryException("Mutating PRAGMA ('$pragmaName') is not allowed in db.query()")
             }
             return
         }
 
         if (sql[i] == ';') {
-            val tail = skipWhitespaceAndComments(sql, i + 1)
+            val tail = SqlScanner.skipWhitespaceAndComments(sql, i + 1)
             if (tail < n) {
                 throw InvalidQueryException("Multiple statements are not allowed with PRAGMA in db.query()")
             }
             if (pragmaName in NON_READONLY_NOARG_PRAGMAS) {
-                throw InvalidQueryException("Mutating PRAGMA ('$pragmaName') is not allowed in db.query(); use db.execute()")
+                throw InvalidQueryException("Mutating PRAGMA ('$pragmaName') is not allowed in db.query()")
             }
             return
         }
 
         if (sql[i] == '(') {
             if (pragmaName !in READONLY_ARG_PRAGMAS) {
-                throw InvalidQueryException("Mutating or parameterized PRAGMA ('$pragmaName') is not allowed in db.query(); use db.execute()")
+                throw InvalidQueryException("Mutating or parameterized PRAGMA ('$pragmaName') is not allowed in db.query()")
             }
-            val afterParens = skipBalancedParens(sql, i)
+            val afterParens = SqlScanner.skipBalancedParens(sql, i)
                 ?: throw InvalidQueryException("Malformed PRAGMA ('$pragmaName') is not allowed in db.query()")
-            var tail = skipWhitespaceAndComments(sql, afterParens)
+            var tail = SqlScanner.skipWhitespaceAndComments(sql, afterParens)
             if (tail < n && sql[tail] == ';') {
-                tail = skipWhitespaceAndComments(sql, tail + 1)
+                tail = SqlScanner.skipWhitespaceAndComments(sql, tail + 1)
             }
             if (tail < n) {
-                throw InvalidQueryException("Mutating or malformed PRAGMA ('$pragmaName') is not allowed in db.query(); use db.execute()")
+                throw InvalidQueryException("Mutating or malformed PRAGMA ('$pragmaName') is not allowed in db.query()")
             }
             return
         }
 
-        throw InvalidQueryException("Mutating PRAGMA ('$pragmaName') is not allowed in db.query(); use db.execute()")
+        throw InvalidQueryException("Mutating PRAGMA ('$pragmaName') is not allowed in db.query()")
     }
+}
 
-    private fun isFunctionCallNext(sql: String, index: Int): Boolean {
+internal object SqlScanner {
+
+    fun isOpenParenNext(sql: String, index: Int): Boolean {
         val next = skipWhitespaceAndComments(sql, index)
         return next < sql.length && sql[next] == '('
     }
 
-    private fun skipWhitespaceAndComments(sql: String, start: Int): Int {
+    fun skipExplainQueryPlan(sql: String, afterExplainIndex: Int): Int {
+        var idx = skipWhitespaceAndComments(sql, afterExplainIndex)
+        val next = readUnquotedWord(sql, idx)
+        if (next != null && next.first == "QUERY") {
+            val afterQuery = skipWhitespaceAndComments(sql, next.second)
+            val plan = readUnquotedWord(sql, afterQuery)
+            if (plan != null && plan.first == "PLAN") {
+                idx = skipWhitespaceAndComments(sql, plan.second)
+            }
+        }
+        return idx
+    }
+
+    fun skipWhitespaceAndComments(sql: String, start: Int): Int {
         val n = sql.length
         var i = start
         while (i < n) {
@@ -168,7 +217,7 @@ internal object ReadOnlySqlGuard {
         return i
     }
 
-    private fun skipQuotedSpan(sql: String, start: Int): Int {
+    fun skipQuotedSpan(sql: String, start: Int): Int {
         val n = sql.length
         val quote = sql[start]
         var i = start + 1
@@ -183,14 +232,14 @@ internal object ReadOnlySqlGuard {
         return i
     }
 
-    private fun skipBracketedSpan(sql: String, start: Int): Int {
+    fun skipBracketedSpan(sql: String, start: Int): Int {
         val n = sql.length
         var i = start + 1
         while (i < n && sql[i] != ']') i++
         return if (i < n) i + 1 else n
     }
 
-    private fun skipBalancedParens(sql: String, openParenIndex: Int): Int? {
+    fun skipBalancedParens(sql: String, openParenIndex: Int): Int? {
         val n = sql.length
         var i = openParenIndex + 1
         var depth = 1
@@ -225,45 +274,55 @@ internal object ReadOnlySqlGuard {
         return null
     }
 
-    private fun readUnquotedWord(sql: String, start: Int): Pair<String, Int>? {
+    fun readUnquotedWord(sql: String, start: Int): Pair<String, Int>? {
         if (start >= sql.length || !(sql[start].isLetter() || sql[start] == '_')) return null
         var i = start
         while (i < sql.length && (sql[i].isLetterOrDigit() || sql[i] == '_')) i++
         return sql.substring(start, i).uppercase() to i
     }
 
-    private fun readPragmaIdentifier(sql: String, start: Int): Pair<String, Int>? {
+    fun readQuotedIdentifier(sql: String, start: Int): Pair<String, Int>? {
         val n = sql.length
         if (start >= n) return null
-        val ch = sql[start]
-        if (ch == '\'' || ch == '"' || ch == '`') {
-            var i = start + 1
-            val sb = StringBuilder()
-            while (i < n) {
-                val c = sql[i]
-                if (c == ch) {
+        val quote = sql[start]
+        if (quote != '"' && quote != '`' && quote != '\'') return null
+        var i = start + 1
+        val sb = StringBuilder()
+        while (i < n) {
+            val c = sql[i]
+            if (c == quote) {
+                i++
+                if (i < n && sql[i] == quote) {
+                    sb.append(quote)
                     i++
-                    if (i < n && sql[i] == ch) {
-                        sb.append(ch)
-                        i++
-                    } else {
-                        val name = sb.toString().uppercase()
-                        return if (name.isEmpty()) null else name to i
-                    }
                 } else {
-                    sb.append(c)
-                    i++
+                    val name = sb.toString().uppercase()
+                    return if (name.isEmpty()) null else name to i
                 }
+            } else {
+                sb.append(c)
+                i++
             }
-            return null
         }
-        if (ch == '[') {
-            var i = start + 1
-            while (i < n && sql[i] != ']') i++
-            if (i >= n) return null
-            val name = sql.substring(start + 1, i).uppercase()
-            return if (name.isEmpty()) null else name to (i + 1)
+        return null
+    }
+
+    fun readBracketedIdentifier(sql: String, start: Int): Pair<String, Int>? {
+        val n = sql.length
+        if (start >= n || sql[start] != '[') return null
+        var i = start + 1
+        while (i < n && sql[i] != ']') i++
+        if (i >= n) return null
+        val name = sql.substring(start + 1, i).uppercase()
+        return if (name.isEmpty()) null else name to (i + 1)
+    }
+
+    fun readPragmaIdentifier(sql: String, start: Int): Pair<String, Int>? {
+        if (start >= sql.length) return null
+        return when (sql[start]) {
+            '\'', '"', '`' -> readQuotedIdentifier(sql, start)
+            '[' -> readBracketedIdentifier(sql, start)
+            else -> readUnquotedWord(sql, start)
         }
-        return readUnquotedWord(sql, start)
     }
 }

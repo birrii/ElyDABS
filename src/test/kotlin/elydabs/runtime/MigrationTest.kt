@@ -206,7 +206,9 @@ class MigrationTest {
         db.open()
         try {
             val fkInsideTx = db.transaction {
-                db.execute("PRAGMA foreign_keys = OFF")
+                db.runOnWriterForTest { conn, _ ->
+                    conn.createStatement().use { it.execute("PRAGMA foreign_keys = OFF") }
+                }
                 db.query("PRAGMA foreign_keys").singleOrNull()?.int("foreign_keys")
             }
             assertEquals(1, fkInsideTx, "SQLite ignores PRAGMA foreign_keys = OFF inside a transaction")

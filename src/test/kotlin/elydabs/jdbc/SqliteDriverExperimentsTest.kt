@@ -160,4 +160,245 @@ class SqliteDriverExperimentsTest {
             }
         }
     }
+
+    @Test
+    fun `experiment - empirical PRAGMA query_only ON matrix and PreparedStatement behavior on sqlite-jdbc 3_54_1_0`(@TempDir tempDir: Path) {
+        data class ProbeResult(val category: String, val sql: String, val mode: String, val outcome: String)
+
+        val results = mutableListOf<ProbeResult>()
+
+        fun probeStatement(conn: java.sql.Connection, sql: String, usePreparedQuery: Boolean): String {
+            return try {
+                if (usePreparedQuery) {
+                    conn.prepareStatement(sql).use { ps ->
+                        ps.executeQuery().use { rs ->
+                            if (rs.next()) "ALLOWED(row=${rs.getObject(1)})" else "ALLOWED(empty)"
+                        }
+                    }
+                } else {
+                    conn.createStatement().use { st ->
+                        val hasRs = st.execute(sql)
+                        if (hasRs) {
+                            st.resultSet.use { rs ->
+                                if (rs.next()) "ALLOWED(rs=${rs.getObject(1)})" else "ALLOWED(rs-empty)"
+                            }
+                        } else {
+                            "ALLOWED(updateCount=${st.updateCount})"
+                        }
+                    }
+                }
+            } catch (e: SQLException) {
+                "REJECTED(code=${e.errorCode}, base=${e.errorCode and 0xFF}, msg=${e.message})"
+            }
+        }
+
+        for (wal in listOf(false, true)) {
+            val dbFile = tempDir.resolve("probe_wal_$wal.db").toAbsolutePath()
+            val attachFile = tempDir.resolve("attach_wal_$wal.db").toAbsolutePath()
+            val vacuumIntoFile = tempDir.resolve("vacuum_into_wal_$wal.db").toAbsolutePath()
+            val modeName = "wal=$wal,query_only=ON"
+
+            // Initialize DB
+            DriverManager.getConnection("jdbc:sqlite:$dbFile").use { setup ->
+                setup.createStatement().use { st ->
+                    if (wal) st.execute("PRAGMA journal_mode = WAL")
+                    st.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                    st.execute("CREATE INDEX idx_t_v ON t(v)")
+                    st.execute("INSERT INTO t VALUES (1, 'seed')")
+                }
+            }
+            DriverManager.getConnection("jdbc:sqlite:$attachFile").use { setup ->
+                setup.createStatement().use { it.execute("CREATE TABLE ext (k TEXT)") }
+            }
+
+            // 1. Fresh connection with PRAGMA query_only = ON (autocommit=true)
+            val cases = listOf(
+                // Transaction control
+                "tx" to "BEGIN",
+                "tx" to "BEGIN IMMEDIATE",
+                "tx" to "SAVEPOINT sp1",
+                "tx" to "RELEASE sp1",
+                "tx" to "ROLLBACK",
+                "tx" to "COMMIT",
+                "tx" to "END",
+                // Mutating PRAGMAs
+                "pragma" to "PRAGMA foreign_keys = OFF",
+                "pragma" to "PRAGMA journal_mode = DELETE",
+                "pragma" to "PRAGMA busy_timeout = 123",
+                "pragma" to "PRAGMA synchronous = OFF",
+                "pragma" to "PRAGMA user_version = 77",
+                "pragma" to "PRAGMA temp_store = MEMORY",
+                "pragma" to "PRAGMA cache_size = 500",
+                "pragma" to "PRAGMA defer_foreign_keys = ON",
+                "pragma" to "PRAGMA wal_checkpoint(TRUNCATE)",
+                "pragma" to "PRAGMA optimize",
+                "pragma" to "PRAGMA shrink_memory",
+                "pragma" to "PRAGMA query_only = OFF",
+                // Attach / maintenance
+                "maint" to "ATTACH DATABASE '${attachFile.toString().replace("'", "''")}' AS aux",
+                "maint" to "DETACH DATABASE aux",
+                "maint" to "VACUUM",
+                "maint" to "VACUUM INTO '${vacuumIntoFile.toString().replace("'", "''")}'",
+                "maint" to "ANALYZE",
+                "maint" to "REINDEX",
+                // Extension loading
+                "ext" to "SELECT load_extension('nonexistent_ext')",
+            )
+
+            for ((cat, sql) in cases) {
+                DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                    conn.createStatement().use {
+                        it.execute("PRAGMA foreign_keys = ON")
+                        it.execute("PRAGMA query_only = ON")
+                    }
+                    val out = probeStatement(conn, sql, usePreparedQuery = false)
+                    results += ProbeResult(cat, sql, modeName, out)
+                    if (sql.startsWith("PRAGMA journal_mode =")) {
+                        val after = probeStatement(conn, "PRAGMA journal_mode", usePreparedQuery = true)
+                        results += ProbeResult("pragma_verify", "PRAGMA journal_mode (after)", modeName, after)
+                    }
+                    if (sql.startsWith("ATTACH ")) {
+                        results += ProbeResult("maint_followup", "INSERT INTO aux.ext VALUES ('x')", modeName, probeStatement(conn, "INSERT INTO aux.ext VALUES ('x')", false))
+                        results += ProbeResult("maint_followup", "DETACH DATABASE aux", modeName, probeStatement(conn, "DETACH DATABASE aux", false))
+                    }
+                    if (sql == "SAVEPOINT sp1") {
+                        results += ProbeResult("tx_followup", "RELEASE sp1 (after SAVEPOINT)", modeName, probeStatement(conn, "RELEASE sp1", false))
+                    }
+                }
+            }
+
+            // Verify journal_mode on a fresh connection if wal=true was mutated
+            if (wal) {
+                DriverManager.getConnection("jdbc:sqlite:$dbFile").use { setup ->
+                    setup.createStatement().use { it.execute("PRAGMA journal_mode = WAL") }
+                }
+            }
+
+            // 2. Inside BEGIN IMMEDIATE (transaction_mode=IMMEDIATE, autoCommit=false) with query_only = ON
+            val txProps = Properties().apply { setProperty("transaction_mode", "IMMEDIATE") }
+            for ((cat, sql) in listOf(
+                "in_tx" to "SAVEPOINT sp_in_tx",
+                "in_tx" to "COMMIT",
+                "in_tx" to "END",
+                "in_tx" to "ROLLBACK",
+                "in_tx" to "PRAGMA query_only = OFF",
+                "in_tx" to "PRAGMA defer_foreign_keys = ON",
+                "in_tx" to "PRAGMA foreign_keys = OFF",
+                "in_tx" to "PRAGMA user_version = 88",
+                "in_tx" to "PRAGMA busy_timeout = 10",
+                "in_tx" to "PRAGMA temp_store = MEMORY",
+                "in_tx" to "PRAGMA cache_size = 100",
+                "in_tx" to "PRAGMA synchronous = OFF",
+                "in_tx" to "ATTACH DATABASE '${attachFile.toString().replace("'", "''")}' AS aux",
+                "in_tx" to "ANALYZE",
+                "in_tx" to "REINDEX",
+                "in_tx" to "VACUUM",
+                "in_tx" to "SELECT load_extension('nonexistent_ext')",
+            )) {
+                DriverManager.getConnection("jdbc:sqlite:$dbFile", txProps).use { conn ->
+                    conn.autoCommit = false
+                    conn.createStatement().use {
+                        it.executeQuery("SELECT COUNT(*) FROM t").close()
+                        it.execute("PRAGMA query_only = ON")
+                    }
+                    val out = probeStatement(conn, sql, usePreparedQuery = false)
+                    results += ProbeResult(cat, sql, "$modeName,in_tx", out)
+                    runCatching { conn.createStatement().use { it.execute("PRAGMA query_only = OFF") } }
+                    runCatching { conn.rollback() }
+                }
+            }
+
+            // 3. PreparedStatement.executeQuery() and executeUpdate() multi-statement & special statements
+            DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
+                for (sql in listOf(
+                    "SELECT 1; INSERT INTO t VALUES (99, 'multi')",
+                    "SELECT 1; PRAGMA query_only = OFF",
+                    "BEGIN",
+                    "COMMIT",
+                    "SAVEPOINT sp_q",
+                    "ANALYZE",
+                    "REINDEX",
+                    "SELECT load_extension('nonexistent_ext')",
+                    "SELECT * FROM pragma_query_only(0)",
+                    "SELECT * FROM pragma_foreign_keys(0)",
+                    "SELECT * FROM pragma_wal_checkpoint('TRUNCATE')",
+                    "SELECT * FROM pragma_optimize()",
+                    "SELECT \"load_extension\"('nonexistent_ext')",
+                )) {
+                    val out = probeStatement(conn, sql, usePreparedQuery = true)
+                    results += ProbeResult("ps_query", sql, modeName, out)
+                }
+                val qoAfter = probeStatement(conn, "PRAGMA query_only", usePreparedQuery = true)
+                results += ProbeResult("ps_query_verify", "PRAGMA query_only (after multi)", modeName, qoAfter)
+            }
+            DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                val out = try {
+                    conn.prepareStatement("INSERT INTO t VALUES (90, 'm1'); INSERT INTO t VALUES (91, 'm2')").use { ps ->
+                        "ALLOWED(updateCount=${ps.executeUpdate()})"
+                    }
+                } catch (e: SQLException) {
+                    "REJECTED(code=${e.errorCode}, msg=${e.message})"
+                }
+                val cnt = probeStatement(conn, "SELECT COUNT(*) FROM t WHERE id IN (90, 91)", usePreparedQuery = true)
+                results += ProbeResult("ps_update_multi", "INSERT 90; INSERT 91", "wal=$wal,writable", "$out -> $cnt")
+            }
+        }
+
+        val summary = results.joinToString("\n") { "[${it.mode}] (${it.category}) ${it.sql} => ${it.outcome}" }
+        println("=== EMPIRICAL H2 MATRIX ===\n$summary\n=== END MATRIX ===")
+
+        fun assertOutcome(mode: String, sqlPrefix: String, expectedPrefix: String) {
+            val hit = results.firstOrNull { it.mode == mode && it.sql.startsWith(sqlPrefix) }
+            assertNotNull(hit, "Missing probe entry for mode=$mode sql=$sqlPrefix")
+            assertTrue(
+                hit.outcome.startsWith(expectedPrefix),
+                "Expected '$expectedPrefix' for [$mode] $sqlPrefix, got: ${hit.outcome}",
+            )
+        }
+
+        for (wal in listOf(false, true)) {
+            val m = "wal=$wal,query_only=ON"
+            // Transaction control allowed under PRAGMA query_only = ON (except BEGIN IMMEDIATE)
+            assertOutcome(m, "BEGIN", "ALLOWED(")
+            assertOutcome(m, "BEGIN IMMEDIATE", "REJECTED(code=8,")
+            assertOutcome(m, "SAVEPOINT sp1", "ALLOWED(")
+            assertOutcome(m, "RELEASE sp1 (after SAVEPOINT)", "ALLOWED(")
+            assertOutcome("$m,in_tx", "SAVEPOINT sp_in_tx", "ALLOWED(")
+            assertOutcome("$m,in_tx", "COMMIT", "ALLOWED(")
+            assertOutcome("$m,in_tx", "END", "ALLOWED(")
+            assertOutcome("$m,in_tx", "ROLLBACK", "ALLOWED(")
+
+            // Mutating PRAGMAs allowed vs blocked under PRAGMA query_only = ON
+            assertOutcome(m, "PRAGMA foreign_keys = OFF", "ALLOWED(")
+            assertOutcome(m, "PRAGMA journal_mode = DELETE", "ALLOWED(rs=delete)")
+            assertOutcome(m, "PRAGMA journal_mode (after)", "ALLOWED(row=delete)")
+            assertOutcome(m, "PRAGMA busy_timeout = 123", "ALLOWED(rs=123)")
+            assertOutcome(m, "PRAGMA synchronous = OFF", "ALLOWED(")
+            assertOutcome(m, "PRAGMA temp_store = MEMORY", "ALLOWED(")
+            assertOutcome(m, "PRAGMA cache_size = 500", "ALLOWED(")
+            assertOutcome(m, "PRAGMA defer_foreign_keys = ON", "ALLOWED(")
+            assertOutcome(m, "PRAGMA wal_checkpoint(TRUNCATE)", "ALLOWED(")
+            assertOutcome(m, "PRAGMA shrink_memory", "ALLOWED(")
+            assertOutcome(m, "PRAGMA query_only = OFF", "ALLOWED(")
+            assertOutcome(m, "PRAGMA user_version = 77", "REJECTED(code=8,")
+            assertOutcome(m, "PRAGMA optimize", "REJECTED(code=8,")
+
+            // Attach / maintenance
+            assertOutcome(m, "ATTACH DATABASE", "ALLOWED(")
+            assertOutcome(m, "INSERT INTO aux.ext", "REJECTED(code=8,")
+            assertOutcome(m, "DETACH DATABASE aux", "ALLOWED(")
+            assertOutcome(m, "VACUUM", "REJECTED(code=8,")
+            assertOutcome(m, "VACUUM INTO", "REJECTED(code=8,")
+            assertOutcome(m, "ANALYZE", "REJECTED(code=8,")
+            assertOutcome(m, "REINDEX", "REJECTED(code=8,")
+
+            // Extension loading
+            assertOutcome(m, "SELECT load_extension", "REJECTED(code=1,")
+
+            // PreparedStatement multi-statement executes only first statement
+            assertOutcome(m, "PRAGMA query_only (after multi)", "ALLOWED(row=1)")
+            assertOutcome("wal=$wal,writable", "INSERT 90; INSERT 91", "ALLOWED(updateCount=1) -> ALLOWED(row=1)")
+        }
+    }
 }

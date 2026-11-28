@@ -767,8 +767,8 @@ class DatabaseLanesAndLifecycleTest {
                     }
                 }
 
-                // WITH ... PRAGMA is rejected by SQLite before any mutation (and must not disable query_only)
-                assertFailsWith<QueryFailureException> {
+                // WITH ... PRAGMA is rejected at the API boundary before acquiring a lane or reaching SQLite
+                assertFailsWith<InvalidQueryException> {
                     db.query("WITH x AS (SELECT 1) PRAGMA query_only = OFF").toList()
                 }
 
