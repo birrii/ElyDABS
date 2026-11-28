@@ -139,3 +139,6 @@ internal class TransactionContext(
 
     companion object Key : CoroutineContext.Key<TransactionContext>
 }
+
+internal fun TransactionContext?.withTransaction(db: Database, tx: ActiveTransaction): TransactionContext =
+    this?.with(db, tx) ?: TransactionContext(mapOf(db to tx))

@@ -43,6 +43,13 @@ data class DatabaseMetrics(
     val slowQueryCount: Long,
 )
 
+internal class OperationMeta(
+    var lane: ExecutionLane,
+    var fingerprint: String,
+    var affectedRows: Int? = null,
+    var cleanupWarning: String? = null,
+)
+
 /**
  * Produces a parameter-free SQL fingerprint by normalizing whitespace and redacting single-quoted string literals.
  */

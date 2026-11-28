@@ -240,21 +240,7 @@ internal class ExecutionLanes(
                             (cleanupEx as? SQLException)?.sqlState,
                             (cleanupEx as? SQLException)?.errorCode,
                         )
-                        try {
-                            replaceDirtyConnection(slot, wrapped)
-                        } catch (reopenEx: Throwable) {
-                            if (primaryFailure is CancellationException) {
-                                primaryFailure.addSuppressed(reopenEx)
-                                return@withContext
-                            }
-                            primaryFailure?.let { reopenEx.addSuppressed(it) }
-                            throw reopenEx
-                        }
-                        if (primaryFailure != null) {
-                            primaryFailure.addSuppressed(wrapped)
-                        } else {
-                            throw wrapped
-                        }
+                        replaceDirtyConnectionWithPrimary(slot, wrapped, primaryFailure)
                     }
                 }
             }
@@ -279,4 +265,46 @@ internal class ExecutionLanes(
             runCatching { readerSlot.connection.close() }
         }
     }
+}
+
+internal fun ExecutionLanes.replaceDirtyConnectionWithPrimary(
+    slot: ConnectionSlot,
+    cause: Throwable,
+    primaryFailure: Throwable?,
+    throwCauseWhenNoPrimaryFailure: Boolean = true,
+) {
+    try {
+        replaceDirtyConnection(slot, cause)
+    } catch (reopenEx: Throwable) {
+        if (primaryFailure is CancellationException) {
+            primaryFailure.addSuppressed(reopenEx)
+            return
+        }
+        primaryFailure?.let { reopenEx.addSuppressed(it) }
+        throw reopenEx
+    }
+    if (throwCauseWhenNoPrimaryFailure) {
+        if (primaryFailure != null) {
+            primaryFailure.addSuppressed(cause)
+        } else {
+            throw cause
+        }
+    }
+}
+
+internal inline fun collectCleanupError(errors: MutableList<Throwable>, block: () -> Unit) {
+    try {
+        block()
+    } catch (t: Throwable) {
+        errors += t
+    }
+}
+
+internal fun collapseCleanupErrors(errors: List<Throwable>): Throwable? {
+    if (errors.isEmpty()) return null
+    val first = errors.first()
+    for (i in 1 until errors.size) {
+        first.addSuppressed(errors[i])
+    }
+    return first
 }
