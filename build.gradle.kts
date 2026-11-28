@@ -27,6 +27,10 @@ kotlin {
     jvmToolchain(21)
 }
 
+java {
+    withSourcesJar()
+}
+
 tasks.test {
     useJUnitPlatform {
         excludeTags("benchmark", "stress")
