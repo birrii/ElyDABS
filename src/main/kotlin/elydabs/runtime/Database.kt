@@ -36,16 +36,21 @@ import elydabs.schema.Table
 import elydabs.sqlite.SqliteDialect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.sql.Connection
 import java.sql.SQLException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -214,6 +219,7 @@ class Database internal constructor(val config: DatabaseConfig) {
     private val inFlight = AtomicInteger(0)
     private val drained = AtomicReference<CompletableDeferred<Unit>?>(null)
     private val closeCompletion = AtomicReference<CompletableDeferred<Unit>?>(null)
+    private val activeFlowJobs = ConcurrentHashMap.newKeySet<Job>()
 
     @Volatile
     private var lanes: ExecutionLanes? = null
@@ -343,6 +349,7 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     suspend fun <R> transaction(block: suspend () -> R): R {
         currentCoroutineContext().ensureActive()
+        ensureNotInFlowCollection("transaction()")
         val existingCtx = currentCoroutineContext()[TransactionContext]
         val existingTx = existingCtx?.get(this)
         if (existingTx != null) {
@@ -407,6 +414,7 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     suspend fun <R> readTransaction(block: suspend () -> R): R {
         currentCoroutineContext().ensureActive()
+        ensureNotInFlowCollection("readTransaction()")
         val existingCtx = currentCoroutineContext()[TransactionContext]
         val existingTx = existingCtx?.get(this)
         if (existingTx != null) {
@@ -458,6 +466,7 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     suspend fun migrate(migrations: Migrations): MigrationReport {
         currentCoroutineContext().ensureActive()
+        ensureNotInFlowCollection("migrate()")
         val existingCtx = currentCoroutineContext()[TransactionContext]
         val existingTx = existingCtx?.get(this)
         if (existingTx != null) {
@@ -672,70 +681,87 @@ class Database internal constructor(val config: DatabaseConfig) {
         compile: () -> CompiledStatement,
         materialize: (java.sql.ResultSet) -> S,
         mapper: (S) -> R,
-    ): Flow<R> = flow {
-        currentCoroutineContext().ensureActive()
-        val existingTx = currentCoroutineContext()[TransactionContext]?.get(this@Database)
-        if (existingTx != null) {
-            if (!existingTx.isActive) {
-                throw TransactionFailureException("Transaction is no longer active")
-            }
-            throw TransactionFailureException("asFlow() is not supported inside a transaction or readTransaction")
-        }
-        val activeLanes = requireOpenLanes()
-        inFlight.incrementAndGet()
-        try {
-            if (_state.get() != DatabaseState.OPEN) {
-                throw DatabaseClosedException("Database is ${_state.get()}")
-            }
-            val compiled = compile()
-            activeLanes.withReaderConnection { conn ->
-                val disp = activeLanes.readerExecutionDispatcher
-                val enforceReadOnly = !activeLanes.hasDedicatedReaders
-                val slot = StatementCancelSlot()
-                activeLanes.registerActiveSlot(slot)
-                val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-                    if (cause is CancellationException) {
-                        slot.cancel()
-                    }
+    ): Flow<R> {
+        val delegate = flow {
+            currentCoroutineContext().ensureActive()
+            val existingTx = currentCoroutineContext()[TransactionContext]?.get(this@Database)
+            if (existingTx != null) {
+                if (!existingTx.isActive) {
+                    throw TransactionFailureException("Transaction is no longer active")
                 }
-                var queryOnlyEnabled = false
-                var ps: java.sql.PreparedStatement? = null
-                var rs: java.sql.ResultSet? = null
-                try {
-                    val opened = withContext(disp) {
-                        if (enforceReadOnly) {
-                            conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
-                            queryOnlyEnabled = true
+                throw TransactionFailureException("asFlow() is not supported inside a transaction or readTransaction")
+            }
+            val activeLanes = requireOpenLanes()
+            inFlight.incrementAndGet()
+            try {
+                if (_state.get() != DatabaseState.OPEN) {
+                    throw DatabaseClosedException("Database is ${_state.get()}")
+                }
+                val compiled = compile()
+                activeLanes.withReaderConnection { conn ->
+                    val disp = activeLanes.readerExecutionDispatcher
+                    val enforceReadOnly = !activeLanes.hasDedicatedReaders
+                    val slot = StatementCancelSlot()
+                    activeLanes.registerActiveSlot(slot)
+                    val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
+                        if (cause is CancellationException) {
+                            slot.cancel()
                         }
-                        JdbcAdapter.openStreamingQuery(conn, compiled, slot)
                     }
-                    ps = opened.first
-                    rs = opened.second
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val snapshot = withContext(disp) {
-                            JdbcAdapter.fetchNextStreamingRow(rs, slot, materialize)
-                        } ?: break
-                        emit(mapper(snapshot))
-                    }
-                } finally {
-                    cancelHandle.dispose()
-                    activeLanes.unregisterActiveSlot(slot)
-                    withContext(NonCancellable + disp) {
-                        slot.detach()
-                        runCatching { rs?.close() }
-                        runCatching { ps?.close() }
-                        if (queryOnlyEnabled) {
-                            runCatching {
-                                conn.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+                    var queryOnlyEnabled = false
+                    var ps: java.sql.PreparedStatement? = null
+                    var rs: java.sql.ResultSet? = null
+                    try {
+                        val opened = withContext(disp) {
+                            if (enforceReadOnly) {
+                                conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
+                                queryOnlyEnabled = true
+                            }
+                            JdbcAdapter.openStreamingQuery(conn, compiled, slot)
+                        }
+                        ps = opened.first
+                        rs = opened.second
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val snapshot = withContext(disp) {
+                                JdbcAdapter.fetchNextStreamingRow(rs, slot, materialize)
+                            } ?: break
+                            emit(mapper(snapshot))
+                        }
+                    } finally {
+                        cancelHandle.dispose()
+                        activeLanes.unregisterActiveSlot(slot)
+                        withContext(NonCancellable + disp) {
+                            slot.detach()
+                            runCatching { rs?.close() }
+                            runCatching { ps?.close() }
+                            if (queryOnlyEnabled) {
+                                runCatching {
+                                    conn.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+                                }
                             }
                         }
                     }
                 }
+            } finally {
+                if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
+                    drained.get()?.complete(Unit)
+                }
             }
-        } finally {
-            if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
-                drained.get()?.complete(Unit)
+        }
+        return object : Flow<R> {
+            override suspend fun collect(collector: FlowCollector<R>) {
+                currentCoroutineContext().ensureActive()
+                ensureNotInFlowCollection("asFlow()")
+                coroutineScope {
+                    val flowJob = coroutineContext[Job]!!
+                    activeFlowJobs.add(flowJob)
+                    try {
+                        delegate.collect(collector)
+                    } finally {
+                        activeFlowJobs.remove(flowJob)
+                    }
+                }
             }
         }
     }
@@ -751,6 +777,7 @@ class Database internal constructor(val config: DatabaseConfig) {
         block: (Connection, StatementCancelSlot) -> R,
     ): R {
         currentCoroutineContext().ensureActive()
+        ensureNotInFlowCollection(if (isWrite) "write operation" else "read operation")
         val activeTx = currentCoroutineContext()[TransactionContext]?.get(this)
         if (activeTx != null) {
             return activeTx.execute(isWrite = isWrite, block = block)
@@ -770,6 +797,20 @@ class Database internal constructor(val config: DatabaseConfig) {
             if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
                 drained.get()?.complete(Unit)
             }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun ensureNotInFlowCollection(operation: String) {
+        if (activeFlowJobs.isEmpty()) return
+        var job: Job? = currentCoroutineContext()[Job]
+        while (job != null) {
+            if (job in activeFlowJobs) {
+                throw InvalidQueryException(
+                    "Cannot execute $operation on this Database inside an active asFlow() collection on the same Database (would deadlock holding the lane/reader permit)",
+                )
+            }
+            job = job.parent
         }
     }
 

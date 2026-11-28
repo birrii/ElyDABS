@@ -1,6 +1,7 @@
 package elydabs.runtime
 
 import elydabs.query.DatabaseClosedException
+import elydabs.query.InvalidQueryException
 import elydabs.query.Row
 import elydabs.query.TransactionFailureException
 import elydabs.query.asc
@@ -9,17 +10,25 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -38,6 +47,7 @@ class FlowTest {
         wal: Boolean = true,
         readers: Int = 2,
         closeTimeoutMs: Long = 5_000L,
+        acquireTimeout: Duration = 5.seconds,
     ): Database = database {
         sqlite(tempDir.resolve(name)) {
             this.wal = wal
@@ -45,8 +55,8 @@ class FlowTest {
             busyTimeout = 5.seconds
         }
         execution {
-            writeAcquireTimeout = 5.seconds
-            readAcquireTimeout = 5.seconds
+            writeAcquireTimeout = acquireTimeout
+            readAcquireTimeout = acquireTimeout
             queryTimeout = 5.seconds
             closeTimeout = closeTimeoutMs.milliseconds
         }
@@ -278,6 +288,170 @@ class FlowTest {
             assertTrue(items.select().count() == 6L)
         } finally {
             db.close()
+        }
+    }
+
+    @Test
+    fun `H5a wal=false re-entrant operations inside collect fail immediately with InvalidQueryException`() = runTest {
+        withContext(Dispatchers.Default) {
+            val db = openDb("h5a-fixed.db", wal = false, readers = 1, acquireTimeout = 30.seconds)
+            db.open()
+            try {
+                val items = db.table(StreamItems)
+                items.createIfAbsent()
+                items.insert {
+                    this[StreamItems.id] = 1L
+                    this[StreamItems.name] = "a"
+                }
+
+                withTimeout(2.seconds) {
+                    val emptyMigrations = migrations { }
+                    val qErr = assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            db.query("SELECT id FROM stream_items").toList()
+                        }
+                    }
+                    assertTrue(qErr.message.orEmpty().contains("asFlow()"))
+
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            db.execute("INSERT INTO stream_items (id, name) VALUES (?, ?)", 2L, "b")
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            items.select().toList()
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            items.select().asFlow().toList()
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            db.transaction { }
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            db.readTransaction { }
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            db.migrate(emptyMigrations)
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            withContext(Dispatchers.Default) {
+                                db.query("SELECT 1").toList()
+                            }
+                        }
+                    }
+                    assertFailsWith<InvalidQueryException> {
+                        items.select().asFlow().collect {
+                            coroutineScope {
+                                launch { db.query("SELECT 1").toList() }
+                            }
+                        }
+                    }
+                }
+                assertEquals(0, db.activeOperations)
+                assertEquals(1L, items.select().count())
+            } finally {
+                db.close()
+            }
+        }
+    }
+
+    @Test
+    fun `H5b wal=true N concurrent flows calling db query inside collect fail immediately without deadlock`() = runTest {
+        withContext(Dispatchers.Default) {
+            val readers = 2
+            val db = openDb("h5b-fixed.db", wal = true, readers = readers, acquireTimeout = 30.seconds)
+            db.open()
+            try {
+                val items = db.table(StreamItems)
+                items.createIfAbsent()
+                items.insertAll((1L..3L).toList()) { id ->
+                    this[StreamItems.id] = id
+                    this[StreamItems.name] = "item-$id"
+                }
+
+                val enteredCount = AtomicInteger(0)
+                val allInCollect = CompletableDeferred<Unit>()
+
+                val failures = withTimeout(2.seconds) {
+                    coroutineScope {
+                        (1..readers).map {
+                            async {
+                                runCatching {
+                                    items.select().asFlow().collect {
+                                        if (enteredCount.incrementAndGet() == readers) {
+                                            allInCollect.complete(Unit)
+                                        }
+                                        allInCollect.await()
+                                        db.query("SELECT id FROM stream_items").toList()
+                                    }
+                                }.exceptionOrNull()
+                            }
+                        }.awaitAll()
+                    }
+                }
+                assertEquals(readers, failures.size)
+                assertTrue(failures.all { it is InvalidQueryException }, "Expected InvalidQueryException, got: $failures")
+                assertEquals(readers, db.availableReaderPermits)
+                assertEquals(0, db.activeOperations)
+            } finally {
+                db.close()
+            }
+        }
+    }
+
+    @Test
+    fun `asFlow preserves SafeCollector compatibility with flow operators and allows operations on a different Database`() = runTest {
+        val db1 = openDb("flow-db1.db", wal = true, readers = 1)
+        val db2 = openDb("flow-db2.db", wal = true, readers = 1)
+        db1.open()
+        db2.open()
+        try {
+            val t1 = db1.table(StreamItems)
+            val t2 = db2.table(StreamItems)
+            t1.createIfAbsent()
+            t2.createIfAbsent()
+            t1.insertAll((1L..5L).toList()) { id ->
+                this[StreamItems.id] = id
+                this[StreamItems.name] = "db1-$id"
+            }
+            t2.insert {
+                this[StreamItems.id] = 100L
+                this[StreamItems.name] = "db2-100"
+            }
+
+            // Operators using SafeCollector (transform, take) plus map/filter must not violate Flow invariant
+            val transformed = t1.select { orderBy(StreamItems.id.asc()) }
+                .asFlow()
+                .filter { it[StreamItems.id] % 2L == 1L }
+                .transform { emit(it[StreamItems.id] * 10L) }
+                .take(2)
+                .map { it + 1L }
+                .toList()
+            assertEquals(listOf(11L, 31L), transformed)
+
+            // Nested query on a DIFFERENT Database instance inside collect is allowed
+            val pairs = mutableListOf<Pair<Long, Long>>()
+            t1.select { orderBy(StreamItems.id.asc()) }.asFlow().take(2).collect { r1 ->
+                val r2Count = t2.select().count()
+                pairs += r1[StreamItems.id] to r2Count
+            }
+            assertEquals(listOf(1L to 1L, 2L to 1L), pairs)
+            assertEquals(1, db1.availableReaderPermits)
+            assertEquals(1, db2.availableReaderPermits)
+        } finally {
+            db1.close()
+            db2.close()
         }
     }
 }
