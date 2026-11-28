@@ -2,14 +2,17 @@ package elydabs.runtime
 
 import elydabs.jdbc.JdbcAdapter
 import elydabs.jdbc.StatementCancelSlot
+import elydabs.query.BatchInsertStatement
 import elydabs.query.CommitOutcomeUncertainException
 import elydabs.query.CompiledStatement
 import elydabs.query.CreateTableStatement
 import elydabs.query.DatabaseClosedException
 import elydabs.query.DeleteBuilder
+import elydabs.query.DeleteStatement
 import elydabs.query.Dialect
 import elydabs.query.DropTableStatement
 import elydabs.query.InsertBuilder
+import elydabs.query.InsertStatement
 import elydabs.query.InvalidQueryException
 import elydabs.query.MigrationException
 import elydabs.query.RawRow
@@ -20,7 +23,9 @@ import elydabs.query.TransactionFailureException
 import elydabs.query.TruncateTableStatement
 import elydabs.query.UnsupportedCapabilityException
 import elydabs.query.UpdateBuilder
+import elydabs.query.UpdateStatement
 import elydabs.query.UpsertBuilder
+import elydabs.query.UpsertStatement
 import elydabs.query.buildDelete
 import elydabs.query.buildDeleteAll
 import elydabs.query.buildInsert
@@ -204,11 +209,23 @@ class BoundTable<T : Table> internal constructor(
     suspend fun update(block: UpdateBuilder.() -> Unit): Int =
         db.executeWriteStatement(buildUpdate(table, allowUnfiltered = false, block))
 
+    suspend fun updateReturning(block: UpdateBuilder.() -> Unit): List<Row> {
+        val stmt = buildUpdate(table, allowUnfiltered = false, block)
+        if (stmt.returning.isEmpty()) throw InvalidQueryException("updateReturning requires returning(...) columns")
+        return db.executeWriteReturning(stmt, stmt.returning)
+    }
+
     suspend fun updateAll(block: UpdateBuilder.() -> Unit): Int =
         db.executeWriteStatement(buildUpdateAll(table, block))
 
     suspend fun delete(block: DeleteBuilder.() -> Unit): Int =
         db.executeWriteStatement(buildDelete(table, allowUnfiltered = false, block))
+
+    suspend fun deleteReturning(block: DeleteBuilder.() -> Unit): List<Row> {
+        val stmt = buildDelete(table, allowUnfiltered = false, block)
+        if (stmt.returning.isEmpty()) throw InvalidQueryException("deleteReturning requires returning(...) columns")
+        return db.executeWriteReturning(stmt, stmt.returning)
+    }
 
     suspend fun deleteAll(): Int =
         db.executeWriteStatement(buildDeleteAll(table))
@@ -628,6 +645,7 @@ class Database internal constructor(val config: DatabaseConfig) {
     }
 
     internal suspend fun executeWriteStatement(statement: elydabs.query.Statement): Int {
+        rejectReturningInNonReturningWrite(statement)
         val compiled = dialect.compile(statement)
         return runTracked(isWrite = true) { conn, stmtRef ->
             JdbcAdapter.executeUpdate(conn, compiled, config.execution.queryTimeout, stmtRef)
@@ -642,6 +660,7 @@ class Database internal constructor(val config: DatabaseConfig) {
     }
 
     internal suspend fun executeInsertGeneratedKey(statement: elydabs.query.Statement): Long? {
+        rejectReturningInNonReturningWrite(statement)
         if (!dialect.capabilities.supportsGeneratedKeys) {
             throw UnsupportedCapabilityException("Dialect does not support generated keys")
         }
@@ -649,6 +668,26 @@ class Database internal constructor(val config: DatabaseConfig) {
         return runTracked(isWrite = true) { conn, stmtRef ->
             JdbcAdapter.executeInsertReturningGeneratedKey(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
+    }
+
+    private fun rejectReturningInNonReturningWrite(statement: elydabs.query.Statement) {
+        val hasReturning = when (statement) {
+            is InsertStatement -> statement.returning.isNotEmpty()
+            is UpsertStatement -> statement.returning.isNotEmpty()
+            is BatchInsertStatement -> statement.returning.isNotEmpty()
+            is UpdateStatement -> statement.returning.isNotEmpty()
+            is DeleteStatement -> statement.returning.isNotEmpty()
+            else -> false
+        }
+        if (hasReturning) {
+            throw InvalidQueryException(
+                "returning(...) is not allowed on Int/key-returning write operations; use *Returning() instead",
+            )
+        }
+    }
+
+    internal fun overrideDialectForTest(dialect: Dialect) {
+        _dialect = dialect
     }
 
     internal suspend fun executeSelect(statement: SelectStatement): List<Row> {

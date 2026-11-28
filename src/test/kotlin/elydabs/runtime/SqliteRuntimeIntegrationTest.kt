@@ -5,6 +5,7 @@ import elydabs.query.InvalidQueryException
 import elydabs.query.MissingColumnException
 import elydabs.query.UnsupportedCapabilityException
 import elydabs.query.and
+import elydabs.query.buildDeleteAll
 import elydabs.query.desc
 import elydabs.query.eq
 import elydabs.query.gt
@@ -12,6 +13,8 @@ import elydabs.query.isNull
 import elydabs.query.plus
 import elydabs.schema.PrimaryKey
 import elydabs.schema.Table
+import elydabs.sqlite.SqliteDialect
+import elydabs.sqlite.SqliteVersion
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
@@ -178,6 +181,181 @@ class SqliteRuntimeIntegrationTest {
                 this[Notes.body] = "hello"
             }
             assertEquals(7L, key)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `updateReturning and deleteReturning return typed rows and guard misuse and capability`(@TempDir tempDir: Path) = runTest {
+        val db = database { sqlite(tempDir.resolve("returning.db")) }
+        db.open()
+        try {
+            val players = db.table(Players)
+            players.createIfAbsent()
+
+            val steveId = UUID.randomUUID()
+            val alexId = UUID.randomUUID()
+            players.insertAll(listOf(steveId to "Steve", alexId to "Alex")) { (id, name) ->
+                this[Players.id] = id
+                this[Players.name] = name
+                this[Players.balance] = 100L
+            }
+
+            // updateReturning returns updated rows (and empty list when no row matches)
+            val updatedRows = players.updateReturning {
+                set(Players.balance, Players.balance + 50L)
+                where { Players.id eq steveId }
+                returning(Players.id, Players.name, Players.balance)
+            }
+            assertEquals(1, updatedRows.size)
+            assertEquals(steveId, updatedRows.single()[Players.id])
+            assertEquals("Steve", updatedRows.single()[Players.name])
+            assertEquals(150L, updatedRows.single()[Players.balance])
+
+            val noMatchUpdate = players.updateReturning {
+                set(Players.balance, 999L)
+                where { Players.id eq UUID.randomUUID() }
+                returning(Players.id)
+            }
+            assertTrue(noMatchUpdate.isEmpty())
+
+            // deleteReturning returns deleted rows and removes them from table
+            val deletedRows = players.deleteReturning {
+                where { Players.id eq alexId }
+                returning(Players.id, Players.name, Players.balance)
+            }
+            assertEquals(1, deletedRows.size)
+            assertEquals(alexId, deletedRows.single()[Players.id])
+            assertEquals("Alex", deletedRows.single()[Players.name])
+            assertEquals(100L, deletedRows.single()[Players.balance])
+            assertEquals(1L, players.select().count())
+
+            val noMatchDelete = players.deleteReturning {
+                where { Players.id eq alexId }
+                returning(Players.id)
+            }
+            assertTrue(noMatchDelete.isEmpty())
+
+            // Missing returning(...) or empty returning() or missing where(...) fails with InvalidQueryException
+            assertFailsWith<InvalidQueryException> {
+                players.updateReturning {
+                    set(Players.balance, 200L)
+                    where { Players.id eq steveId }
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.updateReturning {
+                    set(Players.balance, 200L)
+                    where { Players.id eq steveId }
+                    returning()
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.updateReturning {
+                    set(Players.balance, 200L)
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.deleteReturning {
+                    where { Players.id eq steveId }
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.deleteReturning {
+                    where { Players.id eq steveId }
+                    returning()
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.deleteReturning {
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.updateReturning {
+                    set(Players.balance, 200L)
+                    where { Players.id eq steveId }
+                    returning(Homes.name)
+                }
+            }
+
+            // Int/key-returning writes reject returning(...) cleanly before I/O
+            assertFailsWith<InvalidQueryException> {
+                players.insert {
+                    this[Players.id] = UUID.randomUUID()
+                    this[Players.name] = "BadInsert"
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.insertOrIgnore {
+                    this[Players.id] = UUID.randomUUID()
+                    this[Players.name] = "BadIgnore"
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.insertAndGetKey {
+                    this[Players.id] = UUID.randomUUID()
+                    this[Players.name] = "BadKey"
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.upsert(Players.id) {
+                    this[Players.id] = steveId
+                    this[Players.name] = "BadUpsert"
+                    onConflictUpdate { set(Players.name, "BadUpsert") }
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.update {
+                    set(Players.balance, 1L)
+                    where { Players.id eq steveId }
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.updateAll {
+                    set(Players.balance, 1L)
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                players.delete {
+                    where { Players.id eq steveId }
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<InvalidQueryException> {
+                db.executeWriteStatement(
+                    buildDeleteAll(Players) {
+                        returning(Players.id)
+                    },
+                )
+            }
+
+            // State unchanged after rejected returning(...) calls
+            assertEquals(150L, players.select { where { Players.id eq steveId } }.singleOrNull()?.get(Players.balance))
+
+            // Capability check on older SQLite version (< 3.35.0)
+            db.overrideDialectForTest(SqliteDialect.forVersion(SqliteVersion(3, 34, 0)))
+            assertFailsWith<UnsupportedCapabilityException> {
+                players.updateReturning {
+                    set(Players.balance, 500L)
+                    where { Players.id eq steveId }
+                    returning(Players.id)
+                }
+            }
+            assertFailsWith<UnsupportedCapabilityException> {
+                players.deleteReturning {
+                    where { Players.id eq steveId }
+                    returning(Players.id)
+                }
+            }
         } finally {
             db.close()
         }

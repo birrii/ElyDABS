@@ -4,6 +4,7 @@ import elydabs.query.DropTableStatement
 import elydabs.query.InvalidQueryException
 import elydabs.query.TruncateTableStatement
 import elydabs.query.UnsupportedCapabilityException
+import elydabs.query.buildDelete
 import elydabs.query.buildDeleteAll
 import elydabs.query.buildInsert
 import elydabs.query.buildInsertAll
@@ -132,6 +133,27 @@ class MvpStatementsAndCapabilitiesTest {
         assertFalse(oldReturning.capabilities.supportsReturning)
         assertTrue(oldReturning.capabilities.supportsUpsert)
         assertFailsWith<UnsupportedCapabilityException> { oldReturning.compile(stmt) }
+
+        val updateRetStmt = buildUpdate(Players) {
+            set(Players.balance, Players.balance + 5L)
+            where { Players.id eq id }
+            returning(Players.id, Players.balance)
+        }
+        assertEquals(
+            """UPDATE "players" SET "balance" = ("players"."balance" + ?) WHERE ("players"."id" = ?) RETURNING "players"."id", "players"."balance"""",
+            modern.compile(updateRetStmt).sql,
+        )
+        assertFailsWith<UnsupportedCapabilityException> { oldReturning.compile(updateRetStmt) }
+
+        val deleteRetStmt = buildDelete(Players) {
+            where { Players.id eq id }
+            returning(Players.id, Players.name)
+        }
+        assertEquals(
+            """DELETE FROM "players" WHERE ("players"."id" = ?) RETURNING "players"."id", "players"."name"""",
+            modern.compile(deleteRetStmt).sql,
+        )
+        assertFailsWith<UnsupportedCapabilityException> { oldReturning.compile(deleteRetStmt) }
 
         val oldUpsert = SqliteDialect.forVersion(SqliteVersion(3, 23, 0))
         assertFalse(oldUpsert.capabilities.supportsUpsert)
