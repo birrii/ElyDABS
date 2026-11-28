@@ -20,7 +20,7 @@ dependencies {
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.kctfork.core)
     testImplementation(libs.sqlite.jdbc)
-    testRuntimeOnly(libs.junit.platform.launcher)
+    testImplementation(libs.junit.platform.launcher)
 }
 
 kotlin {
@@ -29,7 +29,7 @@ kotlin {
 
 tasks.test {
     useJUnitPlatform {
-        excludeTags("benchmark")
+        excludeTags("benchmark", "stress")
     }
 }
 
@@ -41,6 +41,24 @@ tasks.register<Test>("benchmarkTest") {
     useJUnitPlatform {
         includeTags("benchmark")
     }
+    testLogging {
+        showStandardStreams = true
+    }
+    shouldRunAfter(tasks.test)
+}
+
+tasks.register<Test>("stressTest") {
+    group = "verification"
+    description = "Runs @Tag(\"stress\") concurrency stress tests."
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform {
+        includeTags("stress")
+    }
+    systemProperty(
+        "elydabs.stress.rounds",
+        (findProperty("stressRounds") ?: System.getProperty("elydabs.stress.rounds") ?: "50").toString(),
+    )
     testLogging {
         showStandardStreams = true
     }
