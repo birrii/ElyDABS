@@ -81,7 +81,7 @@ class BotDataService(
             }.map { it.toUserXpRecord() }.singleOrNull()
             val previousLevel = previous?.level ?: 1
 
-            userXp.upsert(UserXp.guildId, UserXp.userId) {
+            val upserted = userXp.upsertReturning(UserXp.guildId, UserXp.userId) {
                 this[UserXp.guildId] = guildId
                 this[UserXp.userId] = userId
                 this[UserXp.xp] = delta
@@ -91,11 +91,9 @@ class BotDataService(
                     set(UserXp.xp, UserXp.xp + delta)
                     set(UserXp.updatedAt, now)
                 }
+                returning(UserXp.xp)
             }
-
-            val updatedXp = userXp.select {
-                where { (UserXp.guildId eq guildId) and (UserXp.userId eq userId) }
-            }.map { it[UserXp.xp] }.singleOrNull()!!
+            val updatedXp = upserted.single()[UserXp.xp]
             val computedLevel = levelForXp(updatedXp)
             if (computedLevel != previousLevel) {
                 userXp.update {

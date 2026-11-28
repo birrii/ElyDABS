@@ -1,6 +1,5 @@
 package elydabs.example.ktor
 
-import elydabs.query.AffectedRowsMismatchException
 import elydabs.query.Row
 import elydabs.query.asc
 import elydabs.query.eq
@@ -132,21 +131,20 @@ class UserService(
         runAppScopedWrite {
             val now = Instant.now().truncatedTo(ChronoUnit.MILLIS)
             db.transaction {
-                users.update {
+                val returned = users.updateReturning {
                     set(Users.displayName, displayName)
                     set(Users.updatedAt, now)
                     where { Users.username eq username }
-                }.requireAffectedRows(1)
+                    returning(Users.username, Users.displayName, Users.loginCount, Users.updatedAt)
+                }
+                returned.size.requireAffectedRows(1)
                 auditEvents.insert {
                     this[AuditEvents.id] = UUID.randomUUID()
                     this[AuditEvents.username] = username
                     this[AuditEvents.action] = "USER_UPDATED"
                     this[AuditEvents.createdAt] = now
                 }
-                users.select {
-                    where { Users.username eq username }
-                }.map { it.toUserRecord() }.singleOrNull()
-                    ?: throw AffectedRowsMismatchException(1, 0)
+                returned.single().toUserRecord()
             }
         }
 
@@ -154,11 +152,13 @@ class UserService(
         runAppScopedWrite {
             val now = Instant.now().truncatedTo(ChronoUnit.MILLIS)
             val updated = db.transaction {
-                users.update {
+                val returned = users.updateReturning {
                     set(Users.loginCount, Users.loginCount + 1L)
                     set(Users.updatedAt, now)
                     where { Users.username eq username }
-                }.requireAffectedRows(1)
+                    returning(Users.username, Users.displayName, Users.loginCount, Users.updatedAt)
+                }
+                returned.size.requireAffectedRows(1)
                 auditEvents.insert {
                     this[AuditEvents.id] = UUID.randomUUID()
                     this[AuditEvents.username] = username
@@ -166,10 +166,7 @@ class UserService(
                     this[AuditEvents.createdAt] = now
                 }
                 onBeforeLoginCommit?.invoke(username)
-                users.select {
-                    where { Users.username eq username }
-                }.map { it.toUserRecord() }.singleOrNull()
-                    ?: throw AffectedRowsMismatchException(1, 0)
+                returned.single().toUserRecord()
             }
             onLoginCommitted?.invoke(username)
             updated

@@ -8,7 +8,6 @@ import elydabs.query.eq
 import elydabs.query.gte
 import elydabs.query.lte
 import elydabs.query.minus
-import elydabs.query.or
 import elydabs.query.plus
 import elydabs.query.requireAffectedRows
 import elydabs.runtime.Database
@@ -76,21 +75,19 @@ class HomeEconomyService(
         return runGuarded {
             val now = Instant.now().truncatedTo(ChronoUnit.MILLIS)
             db.transaction {
-                accounts.insertOrIgnore {
+                val returned = accounts.upsertReturning(Accounts.uuid) {
                     this[Accounts.uuid] = playerUuid
                     this[Accounts.name] = playerName
                     this[Accounts.balance] = initialBalance
                     this[Accounts.updatedAt] = now
+                    onConflictUpdate {
+                        set(Accounts.name, playerName)
+                        set(Accounts.updatedAt, now)
+                    }
+                    returning(Accounts.uuid, Accounts.name, Accounts.balance, Accounts.updatedAt)
                 }
-                accounts.update {
-                    set(Accounts.name, playerName)
-                    set(Accounts.updatedAt, now)
-                    where { Accounts.uuid eq playerUuid }
-                }.requireAffectedRows(1)
-                accounts.select {
-                    where { Accounts.uuid eq playerUuid }
-                }.map { it.toAccountRecord() }.singleOrNull()
-                    ?: throw AffectedRowsMismatchException(1, 0)
+                returned.size.requireAffectedRows(1)
+                returned.single().toAccountRecord()
             }
         }
     }
@@ -211,15 +208,17 @@ class HomeEconomyService(
             var stage = "debit"
             try {
                 db.transaction {
-                    accounts.update {
+                    val senderRows = accounts.updateReturning {
                         set(Accounts.balance, Accounts.balance - amount)
                         set(Accounts.name, senderName)
                         set(Accounts.updatedAt, now)
                         where { (Accounts.uuid eq senderUuid) and (Accounts.balance gte amount) }
-                    }.requireAffectedRows(1)
+                        returning(Accounts.balance)
+                    }
+                    senderRows.size.requireAffectedRows(1)
 
                     stage = "credit"
-                    accounts.update {
+                    val receiverRows = accounts.updateReturning {
                         set(Accounts.balance, Accounts.balance + amount)
                         set(Accounts.name, receiverName)
                         set(Accounts.updatedAt, now)
@@ -227,7 +226,9 @@ class HomeEconomyService(
                             (Accounts.uuid eq receiverUuid) and
                                 (Accounts.balance lte (Long.MAX_VALUE - amount))
                         }
-                    }.requireAffectedRows(1)
+                        returning(Accounts.balance)
+                    }
+                    receiverRows.size.requireAffectedRows(1)
 
                     onBeforeTransferCommit?.invoke()
 
@@ -239,15 +240,10 @@ class HomeEconomyService(
                         this[Ledger.createdAt] = now
                     }
 
-                    val updated = accounts.select {
-                        columns(Accounts.uuid, Accounts.balance)
-                        where { (Accounts.uuid eq senderUuid) or (Accounts.uuid eq receiverUuid) }
-                    }.toList().associate { it[Accounts.uuid] to it[Accounts.balance] }
-
                     TransferResult.Success(
                         ledgerId = ledgerId,
-                        senderBalance = updated.getValue(senderUuid),
-                        receiverBalance = updated.getValue(receiverUuid),
+                        senderBalance = senderRows.single()[Accounts.balance],
+                        receiverBalance = receiverRows.single()[Accounts.balance],
                         amount = amount,
                         createdAt = now,
                     )
