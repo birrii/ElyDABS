@@ -8,7 +8,7 @@ import elydabs.schema.NullableSqlType
 import elydabs.schema.SchemaException
 import elydabs.schema.SqlType
 
-interface Expression<T>
+interface Expression<out T>
 
 interface Projection<T> : Expression<T> {
     val type: SqlType<T>
@@ -77,6 +77,18 @@ data class OrderBy(val expression: Projection<*>, val ascending: Boolean)
 
 infix fun <T : Any> Column<T>.eq(value: T): Predicate = Comparison(this, ComparisonOp.EQ, Parameter(value, type))
 infix fun <T : Any> Column<T>.neq(value: T): Predicate = Comparison(this, ComparisonOp.NEQ, Parameter(value, type))
+infix fun <T : Any> Column<T>.eq(other: Column<T>): Predicate = Comparison(this, ComparisonOp.EQ, other)
+infix fun <T : Any> Column<T>.neq(other: Column<T>): Predicate = Comparison(this, ComparisonOp.NEQ, other)
+
+@JvmName("eqColumnNullableRight")
+infix fun <T : Any> Column<T>.eq(other: Column<T?>): Predicate = Comparison<T?>(this, ComparisonOp.EQ, other)
+
+@JvmName("eqColumnNullableLeft")
+infix fun <T : Any> Column<T?>.eq(other: Column<T>): Predicate = Comparison<T?>(this, ComparisonOp.EQ, other)
+
+@JvmName("eqColumnBothNullable")
+infix fun <T : Any> Column<T?>.eq(other: Column<T?>): Predicate = Comparison<T?>(this, ComparisonOp.EQ, other)
+
 infix fun <T : Comparable<T>> Column<T>.gt(value: T): Predicate = Comparison(this, ComparisonOp.GT, Parameter(value, type))
 infix fun <T : Comparable<T>> Column<T>.gte(value: T): Predicate = Comparison(this, ComparisonOp.GTE, Parameter(value, type))
 infix fun <T : Comparable<T>> Column<T>.lt(value: T): Predicate = Comparison(this, ComparisonOp.LT, Parameter(value, type))

@@ -163,6 +163,10 @@ open class SqliteDialect(
         val sb = StringBuilder("SELECT ")
         sb.append(stmt.projections.joinToString(", ") { renderProjection(it) })
         sb.append(" FROM ").append(quote(stmt.table.tableName))
+        stmt.join?.let { j ->
+            sb.append(' ').append(j.type.sql).append(' ').append(quote(j.table.tableName))
+                .append(" ON ").append(renderExpr(j.on, bindings))
+        }
         stmt.where?.let { sb.append(" WHERE ").append(renderExpr(it, bindings)) }
         if (stmt.groupBy.isNotEmpty()) {
             sb.append(" GROUP BY ").append(stmt.groupBy.joinToString(", ") { qualified(it) })

@@ -44,10 +44,22 @@ data class BatchInsertStatement(
     val returning: List<Column<*>> = emptyList(),
 ) : Statement
 
+enum class JoinType(val sql: String) {
+    INNER("INNER JOIN"),
+    LEFT("LEFT JOIN"),
+}
+
+data class JoinClause(
+    val type: JoinType,
+    val table: Table,
+    val on: Predicate,
+)
+
 data class SelectStatement(
     val table: Table,
     val projections: List<Projection<*>>,
     val where: Predicate?,
+    val join: JoinClause? = null,
     val groupBy: List<Column<*>> = emptyList(),
     val orderBy: List<OrderBy> = emptyList(),
     val limit: Int? = null,
@@ -84,42 +96,51 @@ private fun requireOwned(table: Table, column: Column<*>) {
     }
 }
 
+private fun requireOwnedIn(tables: List<Table>, column: Column<*>) {
+    if (tables.none { it === column.owner }) {
+        val allowed = tables.joinToString(", ") { "'${it.tableName}'" }
+        throw InvalidQueryException("Column '${column.owner.tableName}.${column.name}' does not belong to query table(s) $allowed")
+    }
+}
+
 private fun validateReturning(table: Table, cols: Array<out Column<*>>): List<Column<*>> {
     if (cols.isEmpty()) throw InvalidQueryException("returning() requires at least one column")
     cols.forEach { requireOwned(table, it) }
     return cols.toList()
 }
 
-private fun validateProjection(table: Table, projection: Projection<*>) {
+private fun validateProjection(tables: List<Table>, projection: Projection<*>) {
     when (projection) {
-        is Column<*> -> requireOwned(table, projection)
-        is Aggregate<*> -> projection.column?.let { requireOwned(table, it) }
-        is AliasedProjection<*> -> validateProjection(table, projection.target)
+        is Column<*> -> requireOwnedIn(tables, projection)
+        is Aggregate<*> -> projection.column?.let { requireOwnedIn(tables, it) }
+        is AliasedProjection<*> -> validateProjection(tables, projection.target)
         else -> throw InvalidQueryException("Unsupported projection node: ${projection::class.simpleName}")
     }
 }
 
-private fun validateExpression(table: Table, expr: Expression<*>) {
+private fun validateExpression(table: Table, expr: Expression<*>) = validateExpressionIn(listOf(table), expr)
+
+private fun validateExpressionIn(tables: List<Table>, expr: Expression<*>) {
     when (expr) {
-        is Column<*> -> requireOwned(table, expr)
-        is Aggregate<*> -> expr.column?.let { requireOwned(table, it) }
-        is AliasedProjection<*> -> validateProjection(table, expr.target)
+        is Column<*> -> requireOwnedIn(tables, expr)
+        is Aggregate<*> -> expr.column?.let { requireOwnedIn(tables, it) }
+        is AliasedProjection<*> -> validateProjection(tables, expr.target)
         is Parameter<*> -> Unit
         is Arithmetic<*> -> {
-            validateExpression(table, expr.left)
-            validateExpression(table, expr.right)
+            validateExpressionIn(tables, expr.left)
+            validateExpressionIn(tables, expr.right)
         }
         is Comparison<*> -> {
-            validateExpression(table, expr.left)
-            validateExpression(table, expr.right)
+            validateExpressionIn(tables, expr.left)
+            validateExpressionIn(tables, expr.right)
         }
         is Logical -> {
-            validateExpression(table, expr.left)
-            validateExpression(table, expr.right)
+            validateExpressionIn(tables, expr.left)
+            validateExpressionIn(tables, expr.right)
         }
-        is NullCheck -> validateExpression(table, expr.expr)
-        is InList<*> -> requireOwned(table, expr.left)
-        is Like -> requireOwned(table, expr.left)
+        is NullCheck -> validateExpressionIn(tables, expr.expr)
+        is InList<*> -> requireOwnedIn(tables, expr.left)
+        is Like -> requireOwnedIn(tables, expr.left)
         else -> throw InvalidQueryException("Unsupported expression node: ${expr::class.simpleName}")
     }
 }
@@ -198,6 +219,7 @@ class UpsertBuilder internal constructor(
 @ElyDabsDsl
 class SelectBuilder internal constructor(private val table: Table) {
     private var selected: List<Projection<*>>? = null
+    private var joinClause: JoinClause? = null
     private var predicate: Predicate? = null
     private val groupByCols = mutableListOf<Column<*>>()
     private val orders = mutableListOf<OrderBy>()
@@ -206,24 +228,37 @@ class SelectBuilder internal constructor(private val table: Table) {
 
     fun columns(vararg cols: Projection<*>) {
         if (cols.isEmpty()) throw InvalidQueryException("Select columns cannot be empty")
-        cols.forEach { validateProjection(table, it) }
         selected = cols.toList()
+    }
+
+    fun innerJoin(other: Table, on: () -> Predicate) = addJoin(JoinType.INNER, other, on)
+
+    fun leftJoin(other: Table, on: () -> Predicate) = addJoin(JoinType.LEFT, other, on)
+
+    private fun addJoin(type: JoinType, other: Table, on: () -> Predicate) {
+        if (joinClause != null) {
+            throw InvalidQueryException("Only a single two-table join is supported in DSL; use raw SQL for multi-table joins")
+        }
+        if (other === table) {
+            throw InvalidQueryException("Self-join on '${table.tableName}' is not supported in DSL; use raw SQL")
+        }
+        other.freeze()
+        val onPred = on()
+        validateExpressionIn(listOf(table, other), onPred)
+        joinClause = JoinClause(type, other, onPred)
     }
 
     fun where(block: () -> Predicate) {
         val p = block()
-        validateExpression(table, p)
         predicate = predicate?.let { it and p } ?: p
     }
 
     fun groupBy(vararg cols: Column<*>) {
         if (cols.isEmpty()) throw InvalidQueryException("groupBy requires at least one column")
-        cols.forEach { requireOwned(table, it) }
         groupByCols += cols
     }
 
     fun orderBy(vararg order: OrderBy) {
-        order.forEach { validateProjection(table, it.expression) }
         orders += order
     }
 
@@ -239,10 +274,17 @@ class SelectBuilder internal constructor(private val table: Table) {
 
     internal fun build(): SelectStatement {
         table.freeze()
+        val allowedTables = listOfNotNull(table, joinClause?.table)
+        val finalProjections = selected ?: allowedTables.flatMap { it.columns }
+        finalProjections.forEach { validateProjection(allowedTables, it) }
+        predicate?.let { validateExpressionIn(allowedTables, it) }
+        groupByCols.forEach { requireOwnedIn(allowedTables, it) }
+        orders.forEach { validateProjection(allowedTables, it.expression) }
         return SelectStatement(
             table = table,
-            projections = selected ?: table.columns,
+            projections = finalProjections,
             where = predicate,
+            join = joinClause,
             groupBy = groupByCols.toList(),
             orderBy = orders.toList(),
             limit = limitValue,
