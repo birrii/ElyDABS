@@ -26,6 +26,7 @@ import java.sql.SQLException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.time.Duration
 
 internal class ConnectionSlot(
@@ -86,8 +87,10 @@ internal class ExecutionLanes(
         if (readerSlots.isNotEmpty()) baseDispatcher.limitedParallelism(readerSlots.size) else null
 
     private val activeSlots = ConcurrentHashMap.newKeySet<StatementCancelSlot>()
+    private val writerWaiters = AtomicInteger(0)
 
     val isWriterLocked: Boolean get() = writerMutex.isLocked
+    val writerQueueLength: Int get() = writerWaiters.get()
     val availableReaderPermits: Int get() = readerSemaphore?.availablePermits ?: 0
     val totalConnections: Int get() = 1 + readerSlots.size
     val hasDedicatedReaders: Boolean get() = readerDispatcher != null
@@ -106,11 +109,16 @@ internal class ExecutionLanes(
 
     suspend fun <R> withWriterConnection(block: suspend (ConnectionSlot) -> R): R {
         currentCoroutineContext().ensureActive()
+        writerWaiters.incrementAndGet()
         try {
-            withTimeout(writeAcquireTimeout) { writerMutex.lock() }
-        } catch (e: TimeoutCancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            throw LockTimeoutException("Timed out after $writeAcquireTimeout waiting for writer lane", e)
+            try {
+                withTimeout(writeAcquireTimeout) { writerMutex.lock() }
+            } catch (e: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                throw LockTimeoutException("Timed out after $writeAcquireTimeout waiting for writer lane", e)
+            }
+        } finally {
+            writerWaiters.decrementAndGet()
         }
         try {
             return block(writerSlot)

@@ -4,9 +4,11 @@ import elydabs.query.ElyDabsDsl
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import java.nio.file.Path
+import java.util.logging.Logger
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 enum class DatabaseState { NEW, OPENING, OPEN, CLOSING, CLOSED }
 
@@ -41,9 +43,23 @@ data class ExecutionConfig(
     }
 }
 
+data class ObservabilityConfig(
+    val slowQueryThreshold: Duration = 1.seconds,
+    val listener: DatabaseEventListener? = null,
+    val warnLogger: Logger? = Logger.getLogger(Database::class.java.name),
+    internal val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+) {
+    init {
+        require(!slowQueryThreshold.isNegative()) {
+            "slowQueryThreshold must be non-negative: $slowQueryThreshold"
+        }
+    }
+}
+
 data class DatabaseConfig(
     val sqlite: SqliteConfig,
     val execution: ExecutionConfig = ExecutionConfig(),
+    val observability: ObservabilityConfig = ObservabilityConfig(),
 )
 
 @ElyDabsDsl
@@ -78,9 +94,25 @@ class ExecutionConfigBuilder internal constructor() {
 }
 
 @ElyDabsDsl
+class ObservabilityConfigBuilder internal constructor() {
+    var slowQueryThreshold: Duration = 1.seconds
+    var listener: DatabaseEventListener? = null
+    var warnLogger: Logger? = Logger.getLogger(Database::class.java.name)
+    internal var timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic
+
+    internal fun build(): ObservabilityConfig = ObservabilityConfig(
+        slowQueryThreshold = slowQueryThreshold,
+        listener = listener,
+        warnLogger = warnLogger,
+        timeSource = timeSource,
+    )
+}
+
+@ElyDabsDsl
 class DatabaseConfigBuilder internal constructor() {
     private var sqliteConfig: SqliteConfig? = null
     private var executionConfig: ExecutionConfig = ExecutionConfig()
+    private var observabilityConfig: ObservabilityConfig = ObservabilityConfig()
 
     fun sqlite(path: String, block: SqliteConfigBuilder.() -> Unit = {}) {
         sqlite(Path.of(path), block)
@@ -94,8 +126,12 @@ class DatabaseConfigBuilder internal constructor() {
         executionConfig = ExecutionConfigBuilder().apply(block).build()
     }
 
+    fun observability(block: ObservabilityConfigBuilder.() -> Unit) {
+        observabilityConfig = ObservabilityConfigBuilder().apply(block).build()
+    }
+
     internal fun build(): DatabaseConfig {
         val sqlite = sqliteConfig ?: throw IllegalStateException("sqlite(...) configuration is required")
-        return DatabaseConfig(sqlite, executionConfig)
+        return DatabaseConfig(sqlite, executionConfig, observabilityConfig)
     }
 }

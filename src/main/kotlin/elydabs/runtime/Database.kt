@@ -63,9 +63,9 @@ import java.sql.SQLException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Level
-import java.util.logging.Logger
 import kotlin.time.Duration
 
 fun database(block: DatabaseConfigBuilder.() -> Unit): Database =
@@ -243,6 +243,8 @@ class BoundTable<T : Table> internal constructor(
 class Database internal constructor(val config: DatabaseConfig) {
     private val _state = AtomicReference(DatabaseState.NEW)
     private val inFlight = AtomicInteger(0)
+    private val rollbackCounter = AtomicLong(0)
+    private val slowQueryCounter = AtomicLong(0)
     private val drained = AtomicReference<CompletableDeferred<Unit>?>(null)
     private val closeCompletion = AtomicReference<CompletableDeferred<Unit>?>(null)
     private val activeFlowJobs = ConcurrentHashMap.newKeySet<Job>()
@@ -261,6 +263,13 @@ class Database internal constructor(val config: DatabaseConfig) {
     internal val isWriterLocked: Boolean get() = lanes?.isWriterLocked ?: false
     internal val availableReaderPermits: Int get() = lanes?.availableReaderPermits ?: 0
     internal val totalConnections: Int get() = lanes?.totalConnections ?: 0
+
+    fun metrics(): DatabaseMetrics = DatabaseMetrics(
+        activeOperations = inFlight.get(),
+        writerQueueLength = lanes?.writerQueueLength ?: 0,
+        rollbackCount = rollbackCounter.get(),
+        slowQueryCount = slowQueryCounter.get(),
+    )
 
     suspend fun open() = openInternal(initHook = null)
 
@@ -405,7 +414,27 @@ class Database internal constructor(val config: DatabaseConfig) {
             }
             throw TransactionFailureException("Nested transactions on the same database are not supported")
         }
-        val activeLanes = requireOpenLanes()
+        val startMark = config.observability.timeSource.markNow()
+        var txOutcome = OperationOutcome.SUCCESS
+        var txErrorClass: String? = null
+        var cleanupWarning: String? = null
+        val activeLanes = try {
+            requireOpenLanes()
+        } catch (t: Throwable) {
+            txOutcome = if (t is CancellationException) OperationOutcome.CANCELLED else OperationOutcome.FAILURE
+            txErrorClass = t::class.simpleName
+            emitEvent(
+                DatabaseEvent(
+                    kind = OperationKind.TRANSACTION,
+                    lane = ExecutionLane.WRITER,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = "TRANSACTION",
+                    outcome = txOutcome,
+                    errorClass = txErrorClass,
+                ),
+            )
+            throw t
+        }
         inFlight.incrementAndGet()
         try {
             if (_state.get() != DatabaseState.OPEN) {
@@ -449,9 +478,12 @@ class Database internal constructor(val config: DatabaseConfig) {
                     primaryFailure = t
                     throw t
                 } finally {
+                    if (!committed) {
+                        rollbackCounter.incrementAndGet()
+                    }
                     withContext(NonCancellable) {
                         tx.deactivateAndAwait()
-                        cleanupTransaction(
+                        cleanupWarning = cleanupTransaction(
                             activeLanes = activeLanes,
                             slot = slot,
                             txConn = txConn,
@@ -462,10 +494,29 @@ class Database internal constructor(val config: DatabaseConfig) {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            txOutcome = OperationOutcome.CANCELLED
+            txErrorClass = e::class.simpleName
+            throw e
+        } catch (t: Throwable) {
+            txOutcome = OperationOutcome.FAILURE
+            txErrorClass = t::class.simpleName
+            throw t
         } finally {
             if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
                 drained.get()?.complete(Unit)
             }
+            emitEvent(
+                DatabaseEvent(
+                    kind = OperationKind.TRANSACTION,
+                    lane = ExecutionLane.WRITER,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = "TRANSACTION",
+                    outcome = txOutcome,
+                    errorClass = txErrorClass,
+                    cleanupWarning = cleanupWarning,
+                ),
+            )
         }
     }
 
@@ -480,7 +531,28 @@ class Database internal constructor(val config: DatabaseConfig) {
             }
             throw TransactionFailureException("Nested transactions on the same database are not supported")
         }
-        val activeLanes = requireOpenLanes()
+        val startMark = config.observability.timeSource.markNow()
+        var lane = if (config.sqlite.wal) ExecutionLane.READER else ExecutionLane.WRITER
+        var outcome = OperationOutcome.SUCCESS
+        var errorClass: String? = null
+        val activeLanes = try {
+            requireOpenLanes()
+        } catch (t: Throwable) {
+            outcome = if (t is CancellationException) OperationOutcome.CANCELLED else OperationOutcome.FAILURE
+            errorClass = t::class.simpleName
+            emitEvent(
+                DatabaseEvent(
+                    kind = OperationKind.READ_TRANSACTION,
+                    lane = lane,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = "READ_TRANSACTION",
+                    outcome = outcome,
+                    errorClass = errorClass,
+                ),
+            )
+            throw t
+        }
+        lane = if (activeLanes.hasDedicatedReaders) ExecutionLane.READER else ExecutionLane.WRITER
         inFlight.incrementAndGet()
         try {
             if (_state.get() != DatabaseState.OPEN) {
@@ -540,10 +612,28 @@ class Database internal constructor(val config: DatabaseConfig) {
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            outcome = OperationOutcome.CANCELLED
+            errorClass = e::class.simpleName
+            throw e
+        } catch (t: Throwable) {
+            outcome = OperationOutcome.FAILURE
+            errorClass = t::class.simpleName
+            throw t
         } finally {
             if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
                 drained.get()?.complete(Unit)
             }
+            emitEvent(
+                DatabaseEvent(
+                    kind = OperationKind.READ_TRANSACTION,
+                    lane = lane,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = "READ_TRANSACTION",
+                    outcome = outcome,
+                    errorClass = errorClass,
+                ),
+            )
         }
     }
 
@@ -570,7 +660,29 @@ class Database internal constructor(val config: DatabaseConfig) {
             }
             throw TransactionFailureException("migrate() cannot be called inside an active transaction")
         }
-        val activeLanes = requireOpenLanes()
+        val startMark = config.observability.timeSource.markNow()
+        var outcome = OperationOutcome.SUCCESS
+        var errorClass: String? = null
+        var migFingerprint = "MIGRATE"
+        var appliedCount = 0
+        var cleanupWarning: String? = null
+        val activeLanes = try {
+            requireOpenLanes()
+        } catch (t: Throwable) {
+            outcome = if (t is CancellationException) OperationOutcome.CANCELLED else OperationOutcome.FAILURE
+            errorClass = t::class.simpleName
+            emitEvent(
+                DatabaseEvent(
+                    kind = OperationKind.MIGRATION,
+                    lane = ExecutionLane.WRITER,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = migFingerprint,
+                    outcome = outcome,
+                    errorClass = errorClass,
+                ),
+            )
+            throw t
+        }
         inFlight.incrementAndGet()
         try {
             if (_state.get() != DatabaseState.OPEN) {
@@ -590,10 +702,12 @@ class Database internal constructor(val config: DatabaseConfig) {
                 }
                 val pending = migrations.steps.filter { it.version > initialVersion }
                 if (pending.isEmpty()) {
+                    migFingerprint = "MIGRATE v$initialVersion->v$initialVersion"
                     return@withWriterConnection MigrationReport(initialVersion, initialVersion, emptyList())
                 }
 
                 var currentVersion = initialVersion
+                migFingerprint = "MIGRATE v$initialVersion->v${migrations.latestVersion}"
                 val applied = mutableListOf<Int>()
                 val scope = MigrationScope(this)
                 for (step in pending) {
@@ -676,10 +790,14 @@ class Database internal constructor(val config: DatabaseConfig) {
                             }
                             currentVersion = step.version
                             applied += step.version
+                            appliedCount = applied.size
                         } catch (t: Throwable) {
                             txPrimaryFailure = t
                             throw t
                         } finally {
+                            if (!committed) {
+                                rollbackCounter.incrementAndGet()
+                            }
                             withContext(NonCancellable) {
                                 tx.deactivateAndAwait()
                                 cleanupTransaction(
@@ -689,7 +807,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                                     isWriter = true,
                                     committed = committed,
                                     primaryFailure = txPrimaryFailure,
-                                )
+                                )?.let { cleanupWarning = it }
                             }
                         }
                     } catch (t: Throwable) {
@@ -699,16 +817,38 @@ class Database internal constructor(val config: DatabaseConfig) {
                         if (step.disableForeignKeys) {
                             withContext(NonCancellable) {
                                 restoreForeignKeysOn(activeLanes, slot, stepPrimaryFailure, committed = stepCommitted)
+                                    ?.let { cleanupWarning = it }
                             }
                         }
                     }
                 }
+                migFingerprint = "MIGRATE v$initialVersion->v$currentVersion"
                 MigrationReport(initialVersion, currentVersion, applied)
             }
+        } catch (e: CancellationException) {
+            outcome = OperationOutcome.CANCELLED
+            errorClass = e::class.simpleName
+            throw e
+        } catch (t: Throwable) {
+            outcome = OperationOutcome.FAILURE
+            errorClass = t::class.simpleName
+            throw t
         } finally {
             if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
                 drained.get()?.complete(Unit)
             }
+            emitEvent(
+                DatabaseEvent(
+                    kind = OperationKind.MIGRATION,
+                    lane = ExecutionLane.WRITER,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = migFingerprint,
+                    affectedRows = appliedCount,
+                    outcome = outcome,
+                    errorClass = errorClass,
+                    cleanupWarning = cleanupWarning,
+                ),
+            )
         }
     }
 
@@ -750,7 +890,12 @@ class Database internal constructor(val config: DatabaseConfig) {
     suspend fun execute(sql: String, vararg params: Any?): Int {
         ExecutionSqlGuard.validateExecutionSql(sql)
         val compiled = compileRawSql(sql, *params)
-        return runTracked(isWrite = true) { conn, stmtRef ->
+        return runTracked(
+            isWrite = true,
+            kind = OperationKind.WRITE,
+            fingerprint = fingerprintSql(compiled.sql),
+            affectedRowsOf = { it },
+        ) { conn, stmtRef ->
             JdbcAdapter.executeUpdate(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
     }
@@ -758,14 +903,24 @@ class Database internal constructor(val config: DatabaseConfig) {
     internal suspend fun executeWriteStatement(statement: elydabs.query.Statement): Int {
         rejectReturningInNonReturningWrite(statement)
         val compiled = dialect.compile(statement)
-        return runTracked(isWrite = true) { conn, stmtRef ->
+        return runTracked(
+            isWrite = true,
+            kind = OperationKind.WRITE,
+            fingerprint = fingerprintSql(compiled.sql),
+            affectedRowsOf = { it },
+        ) { conn, stmtRef ->
             JdbcAdapter.executeUpdate(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
     }
 
     internal suspend fun executeWriteReturning(statement: elydabs.query.Statement, columns: List<Column<*>>): List<Row> {
         val compiled = dialect.compile(statement)
-        return runTracked(isWrite = true) { conn, stmtRef ->
+        return runTracked(
+            isWrite = true,
+            kind = OperationKind.WRITE,
+            fingerprint = fingerprintSql(compiled.sql),
+            affectedRowsOf = { it.size },
+        ) { conn, stmtRef ->
             JdbcAdapter.executeQueryTyped(conn, compiled, columns, config.execution.queryTimeout, stmtRef)
         }
     }
@@ -776,7 +931,12 @@ class Database internal constructor(val config: DatabaseConfig) {
             throw UnsupportedCapabilityException("Dialect does not support generated keys")
         }
         val compiled = dialect.compile(statement)
-        return runTracked(isWrite = true) { conn, stmtRef ->
+        return runTracked(
+            isWrite = true,
+            kind = OperationKind.WRITE,
+            fingerprint = fingerprintSql(compiled.sql),
+            affectedRowsOf = { if (it != null) 1 else 0 },
+        ) { conn, stmtRef ->
             JdbcAdapter.executeInsertReturningGeneratedKey(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
     }
@@ -803,13 +963,21 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     internal suspend fun executeSelect(statement: SelectStatement): List<Row> {
         val compiled = dialect.compile(statement)
-        return runTracked(isWrite = false) { conn, stmtRef ->
+        return runTracked(
+            isWrite = false,
+            kind = OperationKind.QUERY,
+            fingerprint = fingerprintSql(compiled.sql),
+        ) { conn, stmtRef ->
             JdbcAdapter.executeQueryTyped(conn, compiled, statement.projections, config.execution.queryTimeout, stmtRef)
         }
     }
 
     internal suspend fun executeRawQuery(compiled: CompiledStatement): List<RawRow> =
-        runTracked(isWrite = false) { conn, stmtRef ->
+        runTracked(
+            isWrite = false,
+            kind = OperationKind.QUERY,
+            fingerprint = fingerprintSql(compiled.sql),
+        ) { conn, stmtRef ->
             JdbcAdapter.executeQueryRaw(conn, compiled, config.execution.queryTimeout, stmtRef)
         }
 
@@ -841,13 +1009,38 @@ class Database internal constructor(val config: DatabaseConfig) {
                 }
                 throw TransactionFailureException("asFlow() is not supported inside a transaction or readTransaction")
             }
-            val activeLanes = requireOpenLanes()
+            val startMark = config.observability.timeSource.markNow()
+            var lane = if (config.sqlite.wal) ExecutionLane.READER else ExecutionLane.WRITER
+            var fingerprint = "STREAM"
+            var emittedCount = 0
+            var outcome = OperationOutcome.SUCCESS
+            var errorClass: String? = null
+            val activeLanes = try {
+                requireOpenLanes()
+            } catch (t: Throwable) {
+                outcome = if (t is CancellationException) OperationOutcome.CANCELLED else OperationOutcome.FAILURE
+                errorClass = t::class.simpleName
+                emitEvent(
+                    DatabaseEvent(
+                        kind = OperationKind.STREAM,
+                        lane = lane,
+                        duration = startMark.elapsedNow(),
+                        fingerprint = fingerprint,
+                        affectedRows = emittedCount,
+                        outcome = outcome,
+                        errorClass = errorClass,
+                    ),
+                )
+                throw t
+            }
+            lane = if (activeLanes.hasDedicatedReaders) ExecutionLane.READER else ExecutionLane.WRITER
             inFlight.incrementAndGet()
             try {
                 if (_state.get() != DatabaseState.OPEN) {
                     throw DatabaseClosedException("Database is ${_state.get()}")
                 }
                 val compiled = compile()
+                fingerprint = fingerprintSql(compiled.sql)
                 activeLanes.withReaderConnection { execSlot ->
                     val disp = activeLanes.readerExecutionDispatcher
                     val enforceReadOnly = !activeLanes.hasDedicatedReaders
@@ -881,7 +1074,9 @@ class Database internal constructor(val config: DatabaseConfig) {
                             if (batch.isEmpty()) break
                             for (snapshot in batch) {
                                 currentCoroutineContext().ensureActive()
-                                emit(mapper(snapshot))
+                                val mapped = mapper(snapshot)
+                                emittedCount++
+                                emit(mapped)
                             }
                             if (batch.size < AS_FLOW_BATCH_SIZE) break
                         }
@@ -953,10 +1148,29 @@ class Database internal constructor(val config: DatabaseConfig) {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                outcome = OperationOutcome.CANCELLED
+                errorClass = e::class.simpleName
+                throw e
+            } catch (t: Throwable) {
+                outcome = OperationOutcome.FAILURE
+                errorClass = t::class.simpleName
+                throw t
             } finally {
                 if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
                     drained.get()?.complete(Unit)
                 }
+                emitEvent(
+                    DatabaseEvent(
+                        kind = OperationKind.STREAM,
+                        lane = lane,
+                        duration = startMark.elapsedNow(),
+                        fingerprint = fingerprint,
+                        affectedRows = emittedCount,
+                        outcome = outcome,
+                        errorClass = errorClass,
+                    ),
+                )
             }
         }
         return object : Flow<R> {
@@ -982,13 +1196,54 @@ class Database internal constructor(val config: DatabaseConfig) {
     internal suspend fun <R> runOnReaderForTest(block: (Connection, StatementCancelSlot) -> R): R =
         runTracked(isWrite = false, block = block)
 
+    internal suspend fun <R> observeSchemaInspect(inTx: Boolean, block: suspend () -> R): R {
+        val currentLanes = lanes
+        val activeTx = currentCoroutineContext()[TransactionContext]?.get(this)
+        val lane = when {
+            inTx && activeTx != null ->
+                if (activeTx.isReadOnly && currentLanes?.hasDedicatedReaders == true) ExecutionLane.READER else ExecutionLane.WRITER
+            currentLanes?.hasDedicatedReaders == true || (currentLanes == null && config.sqlite.wal) -> ExecutionLane.READER
+            else -> ExecutionLane.WRITER
+        }
+        return observeOperation(
+            kind = OperationKind.SCHEMA_INSPECT,
+            lane = lane,
+            fingerprint = "SCHEMA_INSPECT",
+            block = block,
+        )
+    }
+
     private suspend fun <R> runTracked(
         isWrite: Boolean,
+        kind: OperationKind? = null,
+        fingerprint: String = "",
+        affectedRowsOf: (R) -> Int? = { null },
         block: (Connection, StatementCancelSlot) -> R,
     ): R {
         currentCoroutineContext().ensureActive()
         ensureNotInFlowCollection(if (isWrite) "write operation" else "read operation")
         val activeTx = currentCoroutineContext()[TransactionContext]?.get(this)
+        val currentLanes = lanes
+        val lane = when {
+            activeTx != null ->
+                if (activeTx.isReadOnly && currentLanes?.hasDedicatedReaders == true) ExecutionLane.READER else ExecutionLane.WRITER
+            isWrite || (currentLanes?.hasDedicatedReaders != true && (currentLanes != null || !config.sqlite.wal)) -> ExecutionLane.WRITER
+            else -> ExecutionLane.READER
+        }
+        return if (kind != null) {
+            observeOperation(kind = kind, lane = lane, fingerprint = fingerprint, affectedRowsOf = affectedRowsOf) {
+                executeOnLaneOrTx(isWrite, activeTx, block)
+            }
+        } else {
+            executeOnLaneOrTx(isWrite, activeTx, block)
+        }
+    }
+
+    private suspend fun <R> executeOnLaneOrTx(
+        isWrite: Boolean,
+        activeTx: ActiveTransaction?,
+        block: (Connection, StatementCancelSlot) -> R,
+    ): R {
         if (activeTx != null) {
             return activeTx.execute(isWrite = isWrite, block = block)
         }
@@ -1007,6 +1262,69 @@ class Database internal constructor(val config: DatabaseConfig) {
             if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
                 drained.get()?.complete(Unit)
             }
+        }
+    }
+
+    private suspend inline fun <R> observeOperation(
+        kind: OperationKind,
+        lane: ExecutionLane,
+        fingerprint: String,
+        crossinline affectedRowsOf: (R) -> Int? = { null },
+        crossinline block: suspend () -> R,
+    ): R {
+        val startMark = config.observability.timeSource.markNow()
+        var outcome = OperationOutcome.SUCCESS
+        var errorClass: String? = null
+        var affectedRows: Int? = null
+        try {
+            val result = block()
+            affectedRows = affectedRowsOf(result)
+            return result
+        } catch (e: CancellationException) {
+            outcome = OperationOutcome.CANCELLED
+            errorClass = e::class.simpleName
+            throw e
+        } catch (t: Throwable) {
+            outcome = OperationOutcome.FAILURE
+            errorClass = t::class.simpleName
+            throw t
+        } finally {
+            emitEvent(
+                DatabaseEvent(
+                    kind = kind,
+                    lane = lane,
+                    duration = startMark.elapsedNow(),
+                    fingerprint = fingerprint,
+                    affectedRows = affectedRows,
+                    outcome = outcome,
+                    errorClass = errorClass,
+                ),
+            )
+        }
+    }
+
+    private fun emitEvent(event: DatabaseEvent) {
+        val obs = config.observability
+        val isSlow = event.slow || (obs.slowQueryThreshold.isPositive() && event.duration >= obs.slowQueryThreshold)
+        val finalEvent = if (isSlow == event.slow) event else event.copy(slow = isSlow)
+        if (finalEvent.slow) {
+            slowQueryCounter.incrementAndGet()
+            obs.warnLogger?.log(
+                Level.WARNING,
+                "Slow ${finalEvent.kind} on ${finalEvent.lane} (${finalEvent.duration}): ${finalEvent.fingerprint}",
+            )
+        }
+        val listener = obs.listener ?: return
+        try {
+            listener.onEvent(finalEvent)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            obs.warnLogger?.log(
+                Level.WARNING,
+                "DatabaseEventListener threw exception on ${finalEvent.kind}: ${t.message}",
+                t,
+            )
         }
     }
 
@@ -1069,12 +1387,12 @@ class Database internal constructor(val config: DatabaseConfig) {
         isWriter: Boolean,
         committed: Boolean,
         primaryFailure: Throwable?,
-    ) {
-        if (slot.connection !== txConn) return
+    ): String? {
+        if (slot.connection !== txConn) return null
         val runOnLane: suspend (ConnectionSlot, (Connection, StatementCancelSlot) -> Unit) -> Unit =
             if (isWriter) { s, b -> activeLanes.runOnWriterLane(s, block = b) }
             else { s, b -> activeLanes.runOnReaderLane(s, block = b) }
-        try {
+        return try {
             runOnLane(slot) { c, _ ->
                 val cleanupErrors = mutableListOf<Throwable>()
                 if (!committed) {
@@ -1097,6 +1415,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                     throw first
                 }
             }
+            null
         } catch (cleanupEx: Throwable) {
             val wrapped = TransactionFailureException(
                 "Failed to clean up ${if (isWriter) "write" else "read"} transaction: ${cleanupEx.message}",
@@ -1113,11 +1432,12 @@ class Database internal constructor(val config: DatabaseConfig) {
         slot: ConnectionSlot,
         primaryFailure: Throwable?,
         committed: Boolean,
-    ) {
-        try {
+    ): String? {
+        return try {
             activeLanes.runOnWriterLane(slot) { c, _ ->
                 c.createStatement().use { it.execute("PRAGMA foreign_keys = ON") }
             }
+            null
         } catch (cleanupEx: Throwable) {
             val wrapped = ConnectionFailureException(
                 "Failed to restore PRAGMA foreign_keys = ON: ${cleanupEx.message}",
@@ -1135,19 +1455,20 @@ class Database internal constructor(val config: DatabaseConfig) {
         wrappedCleanup: Throwable,
         primaryFailure: Throwable?,
         committed: Boolean,
-    ) {
+    ): String? {
         if (committed) {
             // Once SQLite COMMIT succeeded, throwing a cleanup error would falsely signal rollback to callers.
             // Heal/replace the dirty connection silently and record the warning instead.
-            logger.log(
+            val warning = "Post-commit cleanup failed after SQLite commit succeeded; replacing dirty connection: ${wrappedCleanup.message}"
+            config.observability.warnLogger?.log(
                 Level.WARNING,
-                "Post-commit cleanup failed after SQLite commit succeeded; replacing dirty connection: ${wrappedCleanup.message}",
+                warning,
                 wrappedCleanup,
             )
             try {
                 activeLanes.replaceDirtyConnection(slot, wrappedCleanup)
             } catch (reopenEx: Throwable) {
-                logger.log(
+                config.observability.warnLogger?.log(
                     Level.SEVERE,
                     "Fatal error replacing dirty connection after committed transaction; database closed: ${reopenEx.message}",
                     reopenEx,
@@ -1156,10 +1477,10 @@ class Database internal constructor(val config: DatabaseConfig) {
                     primaryFailure.addSuppressed(wrappedCleanup)
                     primaryFailure.addSuppressed(reopenEx)
                 }
-                return
+                return "$warning (reopen failed fatally: ${reopenEx.message})"
             }
             primaryFailure?.addSuppressed(wrappedCleanup)
-            return
+            return warning
         }
 
         try {
@@ -1167,7 +1488,7 @@ class Database internal constructor(val config: DatabaseConfig) {
         } catch (reopenEx: Throwable) {
             if (primaryFailure is CancellationException) {
                 primaryFailure.addSuppressed(reopenEx)
-                return
+                return null
             }
             primaryFailure?.let { reopenEx.addSuppressed(it) }
             throw reopenEx
@@ -1177,6 +1498,7 @@ class Database internal constructor(val config: DatabaseConfig) {
         } else {
             throw wrappedCleanup
         }
+        return null
     }
 
     private fun handleFatalConnectionFailure() {
@@ -1196,6 +1518,5 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     private companion object {
         const val AS_FLOW_BATCH_SIZE = 256
-        private val logger: Logger = Logger.getLogger(Database::class.java.name)
     }
 }

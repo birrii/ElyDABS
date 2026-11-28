@@ -424,7 +424,7 @@ db.migrate(migrations)
 
 Exception hierarchy đề xuất: `DatabaseException`, `DatabaseClosed`, `ConnectionFailure`, `QueryFailure`, `ConstraintViolation`, `SchemaMismatch`, `UnsupportedCapability`, `TransactionFailure`, `MissingColumn`, `LockTimeout` (acquisition timeout), `InvalidQuery` (ví dụ column sai table, update không predicate). Preserve cause/SQLState/vendor code; không expose password hoặc bound sensitive value. `CancellationException` không wrap thành `DatabaseException`. Affected rows = 0 là kết quả bình thường trừ khi consumer yêu cầu invariant.
 
-Logging hook: query fingerprint, duration, operation kind, lane, affected rows, failure class, và cảnh báo slow query theo ngưỡng cấu hình. Metrics: active operations, writer queue length, reader wait, execution latency, rollback count. Debug compile output có SQL placeholder và optional redacted bindings. Không thêm telemetry external mặc định.
+Logging hook & metrics (đã cài đặt, zero-dependency): `observability { slowQueryThreshold = 1.seconds; listener = DatabaseEventListener { ... }; warnLogger = ... }` phát `DatabaseEvent(kind, lane, duration, fingerprint, affectedRows, outcome, errorClass, slow, cleanupWarning)` qua `TimeSource.Monotonic` (không chứa bound parameter value, đồng thời redact literal `'...'` trong `fingerprint`, cảnh báo JUL khi slow query hoặc post-commit cleanup fail, exception từ listener không làm hỏng DB operation và không nuốt `CancellationException`). `db.metrics()` trả `DatabaseMetrics(activeOperations, writerQueueLength, rollbackCount, slowQueryCount)`. Không thêm telemetry external mặc định.
 
 ## 15. Tích hợp consumer
 

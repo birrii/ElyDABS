@@ -97,10 +97,12 @@ class SchemaInspector internal constructor(
      */
     suspend fun inspect(): InspectedSchema {
         val inTx = currentCoroutineContext()[TransactionContext]?.get(db) != null
-        return if (inTx) {
-            inspectOnCurrentContext()
-        } else {
-            db.readTransaction { inspectOnCurrentContext() }
+        return db.observeSchemaInspect(inTx) {
+            if (inTx) {
+                inspectOnCurrentContext()
+            } else {
+                db.readTransaction { inspectOnCurrentContext() }
+            }
         }
     }
 
