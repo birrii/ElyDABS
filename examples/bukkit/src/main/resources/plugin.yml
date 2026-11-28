@@ -1,0 +1,21 @@
+name: ElyDabsExample
+version: 0.1.0-SNAPSHOT
+main: elydabs.example.bukkit.plugin.ElyDabsExamplePlugin
+api-version: '1.21'
+description: ElyDABS example Paper plugin for Homes and Economy
+commands:
+  sethome:
+    description: Save your current location as a named home
+    usage: /sethome [name]
+  home:
+    description: Teleport to a saved home
+    usage: /home [name]
+  delhome:
+    description: Delete a saved home
+    usage: /delhome [name]
+  balance:
+    description: Check your balance
+    usage: /balance
+  pay:
+    description: Transfer funds to another player
+    usage: /pay <player> <amount>
