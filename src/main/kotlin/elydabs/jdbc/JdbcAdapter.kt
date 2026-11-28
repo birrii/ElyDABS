@@ -7,6 +7,7 @@ import elydabs.query.ConstraintViolationException
 import elydabs.query.DatabaseException
 import elydabs.query.InvalidQueryException
 import elydabs.query.LockTimeoutException
+import elydabs.query.Projection
 import elydabs.query.QueryFailureException
 import elydabs.query.RawRow
 import elydabs.query.Row
@@ -169,21 +170,29 @@ internal object JdbcAdapter {
     fun executeQueryTyped(
         connection: Connection,
         compiled: CompiledStatement,
-        columns: List<Column<*>>,
+        projections: List<Projection<*>>,
         queryTimeout: Duration,
         cancelSlot: StatementCancelSlot? = null,
     ): List<Row> = withPreparedStatement(connection, compiled, queryTimeout, cancelSlot) { ps ->
         ps.executeQuery().use { rs ->
             val rows = mutableListOf<Row>()
             while (rs.next()) {
-                val map = LinkedHashMap<Column<*>, Any?>(columns.size)
-                columns.forEachIndexed { idx, col ->
-                    map[col] = col.type.fromRaw(rs.getObject(idx + 1))
-                }
-                rows += Row(map)
+                rows += materializeRow(rs, projections)
             }
             rows
         }
+    }
+
+    internal fun materializeRow(
+        rs: java.sql.ResultSet,
+        projections: List<Projection<*>>,
+    ): Row {
+        val map = LinkedHashMap<Projection<*>, Any?>(projections.size)
+        projections.forEachIndexed { idx, proj ->
+            val raw = rs.getObject(idx + 1)
+            map[proj] = if (raw == null) null else proj.type.fromRaw(raw)
+        }
+        return Row(map)
     }
 
     fun executeQueryRaw(

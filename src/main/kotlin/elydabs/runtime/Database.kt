@@ -107,10 +107,10 @@ class Query<R> internal constructor(
     }
 
     suspend fun count(): Long {
-        if (statement.limit != null || statement.offset != null) {
-            throw InvalidQueryException("count() is not supported on a query with limit() or offset()")
+        if (statement.limit != null || statement.offset != null || statement.groupBy.isNotEmpty()) {
+            throw InvalidQueryException("count() is not supported on a query with limit(), offset(), or groupBy()")
         }
-        val compiled = db.dialect.compile(statement.copy(columns = listOf(statement.table.columns.first()), orderBy = emptyList()))
+        val compiled = db.dialect.compile(statement.copy(projections = listOf(statement.table.columns.first()), orderBy = emptyList()))
         val fromIdx = compiled.sql.indexOf(" FROM ")
         val countSql = "SELECT COUNT(*)${compiled.sql.substring(fromIdx)}"
         return db.executeRawQuery(CompiledStatement(countSql, compiled.bindings)).single().long("COUNT(*)")
@@ -874,7 +874,7 @@ class Database internal constructor(val config: DatabaseConfig) {
     internal suspend fun executeSelect(statement: SelectStatement): List<Row> {
         val compiled = dialect.compile(statement)
         return runTracked(isWrite = false) { conn, stmtRef ->
-            JdbcAdapter.executeQueryTyped(conn, compiled, statement.columns, config.execution.queryTimeout, stmtRef)
+            JdbcAdapter.executeQueryTyped(conn, compiled, statement.projections, config.execution.queryTimeout, stmtRef)
         }
     }
 

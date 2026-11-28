@@ -1,6 +1,6 @@
 package elydabs.schema
 
-import elydabs.query.Expression
+import elydabs.query.Projection
 import java.math.BigDecimal
 import java.time.Instant
 import java.util.UUID
@@ -14,10 +14,10 @@ data class PrimaryKey(val columns: List<Column<*>>)
 class Column<T>(
     val name: String,
     val owner: Table,
-    val type: SqlType<T>,
+    override val type: SqlType<T>,
     val defaultValue: T? = null,
     val hasDefault: Boolean = false,
-) : Expression<T> {
+) : Projection<T> {
     val nullable: Boolean get() = type.nullable
     override fun toString(): String = "${owner.tableName}.$name"
 }

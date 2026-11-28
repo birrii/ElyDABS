@@ -46,12 +46,15 @@ data class BatchInsertStatement(
 
 data class SelectStatement(
     val table: Table,
-    val columns: List<Column<*>>,
+    val projections: List<Projection<*>>,
     val where: Predicate?,
-    val orderBy: List<OrderBy>,
-    val limit: Int?,
+    val groupBy: List<Column<*>> = emptyList(),
+    val orderBy: List<OrderBy> = emptyList(),
+    val limit: Int? = null,
     val offset: Int? = null,
-) : Statement
+) : Statement {
+    val columns: List<Column<*>> get() = projections.filterIsInstance<Column<*>>()
+}
 
 data class UpdateStatement(
     val table: Table,
@@ -87,9 +90,20 @@ private fun validateReturning(table: Table, cols: Array<out Column<*>>): List<Co
     return cols.toList()
 }
 
+private fun validateProjection(table: Table, projection: Projection<*>) {
+    when (projection) {
+        is Column<*> -> requireOwned(table, projection)
+        is Aggregate<*> -> projection.column?.let { requireOwned(table, it) }
+        is AliasedProjection<*> -> validateProjection(table, projection.target)
+        else -> throw InvalidQueryException("Unsupported projection node: ${projection::class.simpleName}")
+    }
+}
+
 private fun validateExpression(table: Table, expr: Expression<*>) {
     when (expr) {
         is Column<*> -> requireOwned(table, expr)
+        is Aggregate<*> -> expr.column?.let { requireOwned(table, it) }
+        is AliasedProjection<*> -> validateProjection(table, expr.target)
         is Parameter<*> -> Unit
         is Arithmetic<*> -> {
             validateExpression(table, expr.left)
@@ -183,15 +197,16 @@ class UpsertBuilder internal constructor(
 
 @ElyDabsDsl
 class SelectBuilder internal constructor(private val table: Table) {
-    private var selected: List<Column<*>>? = null
+    private var selected: List<Projection<*>>? = null
     private var predicate: Predicate? = null
+    private val groupByCols = mutableListOf<Column<*>>()
     private val orders = mutableListOf<OrderBy>()
     private var limitValue: Int? = null
     private var offsetValue: Int? = null
 
-    fun columns(vararg cols: Column<*>) {
+    fun columns(vararg cols: Projection<*>) {
         if (cols.isEmpty()) throw InvalidQueryException("Select columns cannot be empty")
-        cols.forEach { requireOwned(table, it) }
+        cols.forEach { validateProjection(table, it) }
         selected = cols.toList()
     }
 
@@ -201,8 +216,14 @@ class SelectBuilder internal constructor(private val table: Table) {
         predicate = predicate?.let { it and p } ?: p
     }
 
+    fun groupBy(vararg cols: Column<*>) {
+        if (cols.isEmpty()) throw InvalidQueryException("groupBy requires at least one column")
+        cols.forEach { requireOwned(table, it) }
+        groupByCols += cols
+    }
+
     fun orderBy(vararg order: OrderBy) {
-        order.forEach { requireOwned(table, it.column) }
+        order.forEach { validateProjection(table, it.expression) }
         orders += order
     }
 
@@ -218,7 +239,15 @@ class SelectBuilder internal constructor(private val table: Table) {
 
     internal fun build(): SelectStatement {
         table.freeze()
-        return SelectStatement(table, selected ?: table.columns, predicate, orders.toList(), limitValue, offsetValue)
+        return SelectStatement(
+            table = table,
+            projections = selected ?: table.columns,
+            where = predicate,
+            groupBy = groupByCols.toList(),
+            orderBy = orders.toList(),
+            limit = limitValue,
+            offset = offsetValue,
+        )
     }
 }
 

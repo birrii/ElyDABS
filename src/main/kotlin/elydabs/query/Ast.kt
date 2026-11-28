@@ -5,9 +5,41 @@ import elydabs.schema.DoubleSqlType
 import elydabs.schema.IntSqlType
 import elydabs.schema.LongSqlType
 import elydabs.schema.NullableSqlType
+import elydabs.schema.SchemaException
 import elydabs.schema.SqlType
 
 interface Expression<T>
+
+interface Projection<T> : Expression<T> {
+    val type: SqlType<T>
+}
+
+enum class AggregateFunction(val sql: String) {
+    COUNT("COUNT"),
+    SUM("SUM"),
+    MIN("MIN"),
+    MAX("MAX"),
+    AVG("AVG"),
+}
+
+data class Aggregate<T>(
+    val function: AggregateFunction,
+    val column: Column<*>?,
+    override val type: SqlType<T>,
+) : Projection<T>
+
+data class AliasedProjection<T>(
+    val target: Projection<T>,
+    val alias: String,
+) : Projection<T> {
+    init {
+        if (alias.isBlank() || alias.indexOf('\u0000') >= 0) {
+            throw SchemaException("Alias name is invalid: '$alias'")
+        }
+    }
+
+    override val type: SqlType<T> get() = target.type
+}
 
 sealed interface Predicate : Expression<Boolean>
 
@@ -41,7 +73,7 @@ data class Arithmetic<T : Number>(
     val right: Expression<T>,
 ) : Expression<T>
 
-data class OrderBy(val column: Column<*>, val ascending: Boolean)
+data class OrderBy(val expression: Projection<*>, val ascending: Boolean)
 
 infix fun <T : Any> Column<T>.eq(value: T): Predicate = Comparison(this, ComparisonOp.EQ, Parameter(value, type))
 infix fun <T : Any> Column<T>.neq(value: T): Predicate = Comparison(this, ComparisonOp.NEQ, Parameter(value, type))
@@ -84,5 +116,39 @@ operator fun Expression<Int>.minus(value: Int): Expression<Int> = Arithmetic(thi
 operator fun Expression<Double>.plus(value: Double): Expression<Double> = Arithmetic(this, ArithmeticOp.ADD, Parameter(value, DoubleSqlType))
 operator fun Expression<Double>.minus(value: Double): Expression<Double> = Arithmetic(this, ArithmeticOp.SUB, Parameter(value, DoubleSqlType))
 
-fun Column<*>.asc(): OrderBy = OrderBy(this, ascending = true)
-fun Column<*>.desc(): OrderBy = OrderBy(this, ascending = false)
+fun Projection<*>.asc(): OrderBy = OrderBy(this, ascending = true)
+fun Projection<*>.desc(): OrderBy = OrderBy(this, ascending = false)
+
+infix fun <T> Projection<T>.alias(name: String): AliasedProjection<T> = AliasedProjection(this, name)
+
+fun countAll(): Aggregate<Long> = Aggregate(AggregateFunction.COUNT, null, LongSqlType)
+fun count(column: Column<*>): Aggregate<Long> = Aggregate(AggregateFunction.COUNT, column, LongSqlType)
+
+fun sum(column: Column<Long>): Aggregate<Long?> = Aggregate(AggregateFunction.SUM, column, NullableSqlType(LongSqlType))
+
+@JvmName("sumInt")
+fun sum(column: Column<Int>): Aggregate<Long?> = Aggregate(AggregateFunction.SUM, column, NullableSqlType(LongSqlType))
+
+@JvmName("sumDouble")
+fun sum(column: Column<Double>): Aggregate<Double?> = Aggregate(AggregateFunction.SUM, column, NullableSqlType(DoubleSqlType))
+
+fun <T : Comparable<T>> min(column: Column<T>): Aggregate<T?> =
+    Aggregate(AggregateFunction.MIN, column, NullableSqlType(column.type))
+
+@JvmName("minNullable")
+fun <T : Comparable<T>> min(column: Column<T?>): Aggregate<T?> =
+    Aggregate(AggregateFunction.MIN, column, column.type)
+
+fun <T : Comparable<T>> max(column: Column<T>): Aggregate<T?> =
+    Aggregate(AggregateFunction.MAX, column, NullableSqlType(column.type))
+
+@JvmName("maxNullable")
+fun <T : Comparable<T>> max(column: Column<T?>): Aggregate<T?> =
+    Aggregate(AggregateFunction.MAX, column, column.type)
+
+fun <T : Number> avg(column: Column<T>): Aggregate<Double?> =
+    Aggregate(AggregateFunction.AVG, column, NullableSqlType(DoubleSqlType))
+
+@JvmName("avgNullable")
+fun <T : Number> avg(column: Column<T?>): Aggregate<Double?> =
+    Aggregate(AggregateFunction.AVG, column, NullableSqlType(DoubleSqlType))

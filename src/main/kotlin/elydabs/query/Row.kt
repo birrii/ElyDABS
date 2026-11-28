@@ -15,13 +15,34 @@ import java.time.Instant
 import java.util.UUID
 
 /** Materialized immutable snapshot of a typed query row; never retains a JDBC ResultSet. */
-class Row internal constructor(private val values: Map<Column<*>, Any?>) {
+class Row internal constructor(private val values: Map<Projection<*>, Any?>) {
     @Suppress("UNCHECKED_CAST")
-    operator fun <T> get(column: Column<T>): T {
-        if (!values.containsKey(column)) {
-            throw MissingColumnException("Column '${column.owner.tableName}.${column.name}' was not selected")
+    operator fun <T> get(projection: Projection<T>): T {
+        if (!values.containsKey(projection)) {
+            throw MissingColumnException("Projection '${describeProjection(projection)}' was not selected")
         }
-        return values[column] as T
+        val value = values[projection]
+        if (value == null && !projection.type.nullable) {
+            throw InvalidQueryException(
+                "Projection '${describeProjection(projection)}' returned NULL (e.g., unmatched LEFT JOIN); use row.getOrNull(...) instead",
+            )
+        }
+        return value as T
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun <T : Any> getOrNull(projection: Projection<T>): T? {
+        if (!values.containsKey(projection)) {
+            throw MissingColumnException("Projection '${describeProjection(projection)}' was not selected")
+        }
+        return values[projection] as T?
+    }
+
+    private fun describeProjection(projection: Projection<*>): String = when (projection) {
+        is Column<*> -> "${projection.owner.tableName}.${projection.name}"
+        is AliasedProjection<*> -> projection.alias
+        is Aggregate<*> -> "${projection.function.sql}(${projection.column ?: "*"})"
+        else -> projection.toString()
     }
 }
 

@@ -1,5 +1,7 @@
 package elydabs.sqlite
 
+import elydabs.query.Aggregate
+import elydabs.query.AliasedProjection
 import elydabs.query.Arithmetic
 import elydabs.query.BatchInsertStatement
 import elydabs.query.Binding
@@ -18,6 +20,7 @@ import elydabs.query.Like
 import elydabs.query.Logical
 import elydabs.query.NullCheck
 import elydabs.query.Parameter
+import elydabs.query.Projection
 import elydabs.query.SelectStatement
 import elydabs.query.Statement
 import elydabs.query.TruncateTableStatement
@@ -158,12 +161,19 @@ open class SqliteDialect(
     private fun compileSelect(stmt: SelectStatement): CompiledStatement {
         val bindings = mutableListOf<Binding<*>>()
         val sb = StringBuilder("SELECT ")
-        sb.append(stmt.columns.joinToString(", ") { qualified(it) })
+        sb.append(stmt.projections.joinToString(", ") { renderProjection(it) })
         sb.append(" FROM ").append(quote(stmt.table.tableName))
         stmt.where?.let { sb.append(" WHERE ").append(renderExpr(it, bindings)) }
+        if (stmt.groupBy.isNotEmpty()) {
+            sb.append(" GROUP BY ").append(stmt.groupBy.joinToString(", ") { qualified(it) })
+        }
         if (stmt.orderBy.isNotEmpty()) {
             sb.append(" ORDER BY ")
-            sb.append(stmt.orderBy.joinToString(", ") { "${qualified(it.column)} ${if (it.ascending) "ASC" else "DESC"}" })
+            sb.append(
+                stmt.orderBy.joinToString(", ") {
+                    "${renderOrderExpr(it.expression)} ${if (it.ascending) "ASC" else "DESC"}"
+                },
+            )
         }
         when {
             stmt.limit != null && stmt.offset != null -> sb.append(" LIMIT ").append(stmt.limit).append(" OFFSET ").append(stmt.offset)
@@ -171,6 +181,21 @@ open class SqliteDialect(
             stmt.offset != null -> sb.append(" LIMIT -1 OFFSET ").append(stmt.offset)
         }
         return CompiledStatement(sb.toString(), bindings)
+    }
+
+    private fun renderProjection(projection: Projection<*>): String = when (projection) {
+        is Column<*> -> qualified(projection)
+        is Aggregate<*> -> {
+            val arg = projection.column?.let { qualified(it) } ?: "*"
+            "${projection.function.sql}($arg)"
+        }
+        is AliasedProjection<*> -> "${renderProjection(projection.target)} AS ${quote(projection.alias)}"
+        else -> throw InvalidQueryException("Unsupported projection node: ${projection::class.simpleName}")
+    }
+
+    private fun renderOrderExpr(projection: Projection<*>): String = when (projection) {
+        is AliasedProjection<*> -> quote(projection.alias)
+        else -> renderProjection(projection)
     }
 
     private fun compileUpdate(stmt: UpdateStatement): CompiledStatement {
