@@ -250,16 +250,26 @@ internal object JdbcAdapter {
         }
     }
 
-    internal fun <T> fetchNextStreamingRow(
+    internal fun <T> fetchStreamingBatch(
         rs: java.sql.ResultSet,
         cancelSlot: StatementCancelSlot,
+        batchSize: Int,
         reader: (java.sql.ResultSet) -> T,
-    ): T? {
+    ): List<T> {
+        require(batchSize > 0) { "batchSize must be positive: $batchSize" }
         if (cancelSlot.isCancelled) {
             throw kotlinx.coroutines.CancellationException("Stream cancelled")
         }
         return try {
-            if (rs.next()) reader(rs) else null
+            val batch = ArrayList<T>(batchSize)
+            while (batch.size < batchSize) {
+                if (cancelSlot.isCancelled) {
+                    throw kotlinx.coroutines.CancellationException("Stream cancelled")
+                }
+                if (!rs.next()) break
+                batch.add(reader(rs))
+            }
+            batch
         } catch (e: SQLException) {
             if (cancelSlot.isCancelled) throw kotlinx.coroutines.CancellationException("Stream cancelled", e)
             throw mapSqlException(e, "query")

@@ -398,7 +398,7 @@ class HardeningBenchmarkTest {
 
                 println("=== H9(ii-A) 100,000 rows, collector=Dispatchers.Default (median of 3 runs) ===")
                 println("toList()                    : ${fmt(toListMedian)} ms (${fmt(rowCount / (toListMedian / 1000.0))} rows/s) runs=${toListRuns.map { fmt(it) }}")
-                println("asFlow() (current 1-row)    : ${fmt(asFlowMedian)} ms (${fmt(rowCount / (asFlowMedian / 1000.0))} rows/s) runs=${asFlowRuns.map { fmt(it) }}")
+                println("asFlow() (production)       : ${fmt(asFlowMedian)} ms (${fmt(rowCount / (asFlowMedian / 1000.0))} rows/s) runs=${asFlowRuns.map { fmt(it) }}")
                 println("  -> ratio (asFlow / toList): ${fmt(asFlowMedian / toListMedian)}x slower")
                 for ((bs, ms) in batchMedians) {
                     println("batchedStream(batch=$bs)    : ${fmt(ms)} ms (${fmt(rowCount / (ms / 1000.0))} rows/s) | vs toList=${fmt(ms / toListMedian)}x | vs asFlow=${fmt(asFlowMedian / ms)}x")
@@ -444,7 +444,7 @@ class HardeningBenchmarkTest {
 
                 println("=== H9(ii-B) 100,000 rows, collector=SingleThreadDispatcher (cross-thread hop, median of 3 runs) ===")
                 println("toList()                    : ${fmt(toListMedian)} ms (${fmt(rowCount / (toListMedian / 1000.0))} rows/s) runs=${toListRuns.map { fmt(it) }}")
-                println("asFlow() (current 1-row)    : ${fmt(asFlowMedian)} ms (${fmt(rowCount / (asFlowMedian / 1000.0))} rows/s) runs=${asFlowRuns.map { fmt(it) }}")
+                println("asFlow() (production)       : ${fmt(asFlowMedian)} ms (${fmt(rowCount / (asFlowMedian / 1000.0))} rows/s) runs=${asFlowRuns.map { fmt(it) }}")
                 println("  -> ratio (asFlow / toList): ${fmt(asFlowMedian / toListMedian)}x slower")
                 for ((bs, ms) in batchMedians) {
                     println("batchedStream(batch=$bs)    : ${fmt(ms)} ms (${fmt(rowCount / (ms / 1000.0))} rows/s) | vs toList=${fmt(ms / toListMedian)}x | vs asFlow=${fmt(asFlowMedian / ms)}x")

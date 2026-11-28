@@ -846,10 +846,15 @@ class Database internal constructor(val config: DatabaseConfig) {
                         rs = opened.second
                         while (true) {
                             currentCoroutineContext().ensureActive()
-                            val snapshot = withContext(disp) {
-                                JdbcAdapter.fetchNextStreamingRow(rs, slot, materialize)
-                            } ?: break
-                            emit(mapper(snapshot))
+                            val batch = withContext(disp) {
+                                JdbcAdapter.fetchStreamingBatch(rs, slot, AS_FLOW_BATCH_SIZE, materialize)
+                            }
+                            if (batch.isEmpty()) break
+                            for (snapshot in batch) {
+                                currentCoroutineContext().ensureActive()
+                                emit(mapper(snapshot))
+                            }
+                            if (batch.size < AS_FLOW_BATCH_SIZE) break
                         }
                     } catch (t: Throwable) {
                         primaryFailure = t
@@ -1130,5 +1135,9 @@ class Database internal constructor(val config: DatabaseConfig) {
             throw DatabaseClosedException("Database is not open (state=$cur)")
         }
         return lanes ?: throw DatabaseClosedException("Database is closed")
+    }
+
+    private companion object {
+        const val AS_FLOW_BATCH_SIZE = 256
     }
 }

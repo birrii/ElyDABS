@@ -137,7 +137,12 @@ class CleanupErrorsH4Test {
             try {
                 val items = db.table(Items)
                 items.createIfAbsent()
-                items.insert { this[Items.id] = 1; this[Items.label] = "row1" }
+                // Seed > AS_FLOW_BATCH_SIZE (256) rows so the streaming cursor remains open across batch boundaries
+                val seedCount = 300
+                items.insertAll((1..seedCount).toList()) { id ->
+                    this[Items.id] = id
+                    this[Items.label] = "row$id"
+                }
 
                 val qEx = assertFailsWith<QueryFailureException> {
                     items.select().asFlow().collect {
@@ -150,10 +155,10 @@ class CleanupErrorsH4Test {
 
                 // Lane must hold a healthy replacement connection
                 val rows = items.select().asFlow().toList()
-                assertEquals(1, rows.size)
-                assertEquals("row1", rows.single()[Items.label])
-                items.insert { this[Items.id] = 2; this[Items.label] = "after-flow-heal" }
-                assertEquals(2L, items.select().count())
+                assertEquals(seedCount, rows.size)
+                assertEquals("row1", rows.first()[Items.label])
+                items.insert { this[Items.id] = seedCount + 1; this[Items.label] = "after-flow-heal" }
+                assertEquals((seedCount + 1).toLong(), items.select().count())
                 assertEquals(0, db.activeOperations)
             } finally {
                 db.close()
