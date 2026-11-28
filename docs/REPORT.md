@@ -1,6 +1,6 @@
 # Báo cáo Tiến độ & Kiểm chứng ElyDABS
 
-> **Trạng thái hiện tại:** Tạm dừng giữa **Phase 4 (P0)** theo yêu cầu người dùng do cạn quota (~2%). Đã hoàn tất **Bước 0 (M0)**, **M1-A (`mavenLocal`)**, **M1-B (`examples/ktor/`)** và **`ADR-0011`** (tất cả đã commit xanh trên `main`). Mã nguồn nháp của `examples/bukkit/` đang nằm untracked trên đĩa để tiếp tục vào phiên sau.
+> **Trạng thái hiện tại:** Đã hoàn tất **Bước 0 (M0)** và **Phase 4 (P0)** (gồm `mavenLocal`, `examples/ktor/`, `examples/bukkit/` + `ADR-0011` + `verifyShadowJar`, `docs/adoption-notes.md`, đồng bộ `DATABASE_DESIGN.md` và push lên `origin/main`). Đang chuyển sang **Phase 5 (P0 — Migration tối giản)**.
 
 ---
 
@@ -13,16 +13,15 @@
 | Bước 0 — Issue B (Stale `TransactionContext` & TOCTOU guard) | P0 | `DONE` | Đã tách thông báo inactive vs nested, chuyển `ActiveTransaction` sang state machine 4 trạng thái + `deactivateAndAwait()`, thêm test `transaction` & `readTransaction`. |
 | Bước 0 — Cập nhật `DATABASE_DESIGN.md` & khởi tạo `docs/REPORT.md` | P0 | `DONE` | Đã đồng bộ mục 10, 11, 21 và khởi tạo đầy đủ 12 mục báo cáo. |
 | Phase 4 (M1-A) — `mavenLocal` publication | P0 | `DONE` | Đã cấu hình `maven-publish` (`elydabs:ElyDABS:0.1.0-SNAPSHOT`), verify `publishToMavenLocal test` xanh (`aaa2cdf`). |
-| Phase 4 (M1-B) — Example Ktor (`examples/ktor/`) | P0 | `DONE` | Composite build độc lập (`includeBuild`), Ktor `3.6.2`, lifecycle hooks, GET reader lane, write tx, chứng minh app-scoped write sống sót khi request bị cancel (`2bb241d`, 6/6 tests xanh). |
-| Phase 4 (M1-C) — Example Bukkit/Paper (`examples/bukkit/` + `ADR-0011`) | P0 | `PARTIAL` | Đã chốt và commit `ADR-0011` (`0058186`, Paper `1.21.11-R0.1-SNAPSHOT` bundle `sqlite-jdbc`, Shadow `9.6.1`). Mã nguồn nháp trong `examples/bukkit/` đang untracked trên đĩa, chưa verify/commit do dừng phiên vì hết quota. |
-| Phase 4 (M1-D) — `docs/adoption-notes.md` & cập nhật `DATABASE_DESIGN.md` | P0 | `PENDING` | Chưa thực hiện; sẽ hoàn tất sau khi xong `examples/bukkit/`. |
-| Phase 5 — Migration (`user_version`, `db.migrate`, rebuild-table) | P0 | `PENDING` | Chưa thực hiện (dời sang phiên sau). |
-| Phase 6 — Custom `SqlType`, Pagination, Aggregation, 2-table Join, `asFlow`, Drift check | P1 | `PENDING` | Chưa thực hiện (dời sang phiên sau). |
-| Phase 4 (P2) — Kord bot example | P2 | `PENDING` | Chưa thực hiện (dời sang phiên sau). |
+| Phase 4 (M1-B) — Example Ktor (`examples/ktor/`) | P0 | `DONE` | Composite build độc lập (`includeBuild`), Ktor `3.6.2`, lifecycle hooks, GET reader lane, write tx, chứng minh app-scoped write sống sót khi request bị cancel (`2bb241d`, 6/6 tests xanh, 3/3 reruns xanh). |
+| Phase 4 (M1-C) — Example Bukkit/Paper (`examples/bukkit/` + `ADR-0011`) | P0 | `DONE` | Đã chốt `ADR-0011` (`0058186`), implement Homes + Economy tách domain, Shadow JAR `4,098,338` bytes qua `verifyShadowJar` + 5/5 unit/concurrency tests (200 concurrent transfers, shutdown drain), 3/3 reruns xanh (`244c631`). **Chưa smoke test trên server Paper thật.** |
+| Phase 4 (M1-D) — `docs/adoption-notes.md` & cập nhật `DATABASE_DESIGN.md` | P0 | `DONE` | Đã ghi 6 adoption notes ưu tiên (`0bb1824`) và cập nhật `DATABASE_DESIGN.md` mục 16, 21 (`687ab9d`). |
+| Phase 5 — Migration (`user_version`, `db.migrate`, rebuild-table) | P0 | `PENDING` | Chuẩn bị thực hiện. |
+| Phase 6 — Custom `SqlType`, Pagination, Aggregation, 2-table Join, `asFlow`, Drift check | P1 | `PENDING` | Chưa thực hiện. |
+| Phase 4 (P2) — Kord bot example | P2 | `PENDING` | Chưa thực hiện. |
 
-- **Trạng thái branch `main`:** Xanh (root `clean check` 69/69 tests; `examples/ktor` `clean check` 6/6 tests). Thư mục WIP `examples/bukkit/` chưa được commit nên không làm bẩn `main`.
-- **Số commit mới từ `40c9168`:** 13 commits trên `main` (bao gồm commit cập nhật `docs/REPORT.md` checkpoint này).
-- **Trạng thái push:** Đã push toàn bộ 13 commits xanh lên `origin/main` để bảo toàn tiến độ trước khi dừng phiên.
+- **Trạng thái branch `main`:** Xanh (`root`: 69/69, `examples/ktor`: 6/6, `examples/bukkit`: 5/5 + `verifyShadowJar`).
+- **Số commit mới từ `40c9168`:** 17 commits trên `main` (đã push toàn bộ lên `origin/main`).
 
 ---
 
@@ -43,7 +42,11 @@
 | `aaa2cdf` | `Configure maven-publish for mavenLocal publication` | Phase 4 (M1-A) |
 | `2bb241d` | `Add Ktor example with lifecycle and app-scoped writes` | Phase 4 (M1-B) |
 | `0058186` | `Add ADR-0011 for Paper Shadow packaging and sqlite-jdbc` | Phase 4 (M1-C) |
-| *(HEAD)* | `Update docs/REPORT.md with Phase 4 checkpoint before pause` | Phase 4 (Checkpoint) |
+| `6d81505` | `Update docs/REPORT.md with Phase 4 checkpoint before pause` | Phase 4 (Checkpoint) |
+| `244c631` | `Add Bukkit/Paper Homes + Economy example with Shadow verification` | Phase 4 (M1-C) |
+| `0bb1824` | `Add Phase 4 adoption notes` | Phase 4 (M1-D) |
+| `687ab9d` | `Update DATABASE_DESIGN.md for Phase 4 Paper/Shadow findings` | Phase 4 (M1-D) |
+| *(HEAD)* | `Update docs/REPORT.md for Phase 4 completion` | Phase 4 |
 
 ---
 
@@ -75,21 +78,23 @@
 | `elydabs.sqlite.SqliteDialectTest` | 5 | 0 | 0 | 0 | 0.004 |
 | `elydabs.sqlite.SqlTypeAndDdlIntegrationTest` | 2 | 0 | 0 | 0 | 0.045 |
 
-### Kết quả kiểm chứng Phase 4 (đã chạy)
-- **Root `clean check` cuối Bước 0 (`reviewer_m0_r2`):** `.\gradlew.bat clean check --console=plain` -> **BUILD SUCCESSFUL in 46s** (**69 tests**, 13 classes, 0 failures).
-- **M1-A (`mavenLocal`):** `.\gradlew.bat publishToMavenLocal test` -> **BUILD SUCCESSFUL** (publish `elydabs:ElyDABS:0.1.0-SNAPSHOT` vào `~/.m2/repository/elydabs/ElyDABS/0.1.0-SNAPSHOT/`).
-- **M1-B (`examples/ktor/`):** `.\gradlew.bat clean check` (chạy bên trong `examples/ktor/`) -> **BUILD SUCCESSFUL in 17.8s** — **6 tests**, **1 test class**, **0 failures**, **0 errors**, **0 skipped**.
+### Kết quả kiểm chứng Phase 4 (đã chạy đầy đủ)
+- **Root `clean check` cuối Phase 4:** `.\gradlew.bat clean check --console=plain` -> **BUILD SUCCESSFUL in 41s** (**69 tests**, 13 classes, 0 failures).
+- **M1-A (`mavenLocal`):** `.\gradlew.bat publishToMavenLocal test` -> **BUILD SUCCESSFUL** (`elydabs:ElyDABS:0.1.0-SNAPSHOT`).
+- **M1-B (`examples/ktor/`):** `.\gradlew.bat clean check` -> **BUILD SUCCESSFUL in 7s** (6/6 tests, 1.668s); chạy lặp 3 lần liên tiếp (`clean check` + 2x `test --rerun-tasks`): **3/3 PASS** (7s, 7s, 6s).
+- **M1-C (`examples/bukkit/`):** `.\gradlew.bat clean check` -> **BUILD SUCCESSFUL in 29s** (5/5 tests, 1.184s) + `verifyShadowJar` PASS (`elydabs-bukkit-example-0.1.0-SNAPSHOT-all.jar`: `4,098,338` bytes, `2,140` entries); chạy lặp 3 lần liên tiếp (`test --rerun-tasks`): **3/3 PASS** (7s, 6s, 5s).
 
-| Test Class (`examples/ktor/`) | Tests | Failures | Errors | Skipped | Time (s) |
+| Test Class (`examples/*`) | Tests | Failures | Errors | Skipped | Time (s) |
 |---|---:|---:|---:|---:|---:|
 | `elydabs.example.ktor.KtorUserServiceTest` | 6 | 0 | 0 | 0 | 1.668 |
+| `elydabs.example.bukkit.HomeEconomyServiceTest` | 5 | 0 | 0 | 0 | 1.184 |
 
-- **Chưa chạy:** Chạy lặp 3 lần liên tiếp concurrency test mới ở cuối Phase 4, `clean check` và `verifyShadowJar` cho `examples/bukkit/` (WIP chưa commit), và các suite của Phase 5–6.
 - **Lệnh tái hiện:**
   ```powershell
   .\gradlew.bat clean check
   .\gradlew.bat publishToMavenLocal
   cd examples\ktor; .\gradlew.bat clean check
+  cd ..\bukkit; .\gradlew.bat clean check
   ```
 
 ---
@@ -129,10 +134,12 @@
     2. Route GET đọc trên reader lane (không bị chặn sau writer transaction đang giữ lock).
     3. Route ghi chạy trong write transaction; failure paths trả 400/404/409.
     4. Critical write chạy trên `appScope` (application-scoped `CoroutineScope`): khi client ngắt kết nối làm cancel request coroutine của Ktor, thao tác ghi vẫn hoàn tất và persist; `ApplicationStopping` drain `appScope` trước khi gọi `db.close()`.
-- **M1-C (Example Bukkit/Paper — `PARTIAL`):**
+- **M1-C (Example Bukkit/Paper — `DONE`, `0058186`, `244c631`):**
   - **ADR mới (`0058186`):** `ADR-0011` (*Paper Packaging, Shadow Relocation, and `sqlite-jdbc` Driver Strategy*) — Paper `1.21.11-R0.1-SNAPSHOT` (bản stable cuối targeting Java 21) bundle sẵn `org.xerial:sqlite-jdbc` trên parent classloader, do đó dùng `com.gradleup.shadow:9.6.1` để shade `ElyDABS` + relocate `kotlin` & `kotlinx.coroutines` kèm `mergeServiceFiles()`, **không** relocate `org.sqlite`, exclude `org.xerial:sqlite-jdbc` trong `shadowJar`, gọi `Class.forName("org.sqlite.JDBC")` ở `onEnable()`, và giữ `sqlite-jdbc:3.54.1.0` ở `testImplementation`. **Chưa smoke test trên server Paper thật.**
-  - **Trạng thái mã nguồn:** Thư mục `examples/bukkit/` đã có bản nháp trên đĩa (`HomeEconomyService.kt`, `Schema.kt`, `ElyDabsExamplePlugin.kt`, `PluginCommands.kt`, `plugin.yml`, `HomeEconomyServiceTest.kt`) nhưng **chưa chạy verify, chưa build Shadow JAR, chưa commit** do dừng phiên sớm.
-- **M1-D (`docs/adoption-notes.md` & cập nhật `DATABASE_DESIGN.md` — `PENDING`):** Chưa thực hiện.
+  - **File chính:** `examples/bukkit/build.gradle.kts` (gồm task `verifyShadowJar` gắn vào `check`), `settings.gradle.kts`, `gradle/libs.versions.toml`, `Schema.kt`, `HomeEconomyService.kt`, `ElyDabsExamplePlugin.kt`, `PluginCommands.kt`, `plugin.yml`, `HomeEconomyServiceTest.kt`.
+  - **Kiểm chứng:** 5/5 tests xanh (insert/upsert/delete home, validation, balance/pay happy+failure paths, 200 concurrent transfers bảo toàn tổng tiền & ledger, shutdown drain) + `verifyShadowJar` pass (`4,098,338` bytes, `2,140` entries, không còn unrelocated `kotlin/`/`kotlinx/coroutines/` và không có `org/sqlite/`).
+- **M1-D (`docs/adoption-notes.md` & `DATABASE_DESIGN.md` — `DONE`, `0bb1824`, `687ab9d`):**
+  - Ghi nhận 6 adoption notes (`AN-1` đến `AN-6`) trong `docs/adoption-notes.md`. Không phát hiện bug trong core nên chưa sửa core ở Phase 4; `AN-4` (index & FK) sẽ được xử lý ngay ở Phase 5 bằng migrations.
 
 ### Phase 5 — Migration tối giản (`PENDING`)
 - Chưa thực hiện.
@@ -188,7 +195,15 @@
 
 ## 8. Adoption notes tổng hợp
 
-- Chưa có dữ liệu thực tế do Phase 4 (`examples/ktor`, `examples/bukkit`, `examples/kord`) chưa triển khai. Sẽ tổng hợp vào `docs/adoption-notes.md` và mục này trong Phase 4.
+Chi tiết đầy đủ nằm tại `docs/adoption-notes.md`. Tóm tắt ưu tiên:
+1. **[P1 — Ktor + Bukkit] `AN-1` Thiếu `BoundTable.updateReturning` / `deleteReturning`:** AST và `SqliteDialect` đã hỗ trợ `RETURNING` cho `UPDATE`/`DELETE`, nhưng `BoundTable` chỉ có `insertReturning`/`upsertReturning` khiến cả 2 example phải chạy thêm 1 `SELECT` trong transaction. Chưa sửa ở Phase 4 (giữ backlog).
+2. **[P1 — Ktor + Bukkit] `AN-2` Boilerplate shutdown gate + drain scope trước `db.close()` (~40 dòng lặp):** Không đưa vào core vì chính sách scope/shutdown thuộc consumer (mục 15).
+3. **[P1 — Ktor + Bukkit] `AN-4` `createIfAbsent()` thiếu `INDEX`/`FOREIGN KEY`:** Giải quyết trực tiếp bằng Phase 5 (`db.migrate`).
+4. **[P1 — Bukkit] `AN-6` Shadow `9.6.1` + Paper `1.21.11-R0.1-SNAPSHOT` (Java 21) + exclude `sqlite-jdbc` chỉ trong `shadowJar`:** Đã chốt tại `ADR-0011` và tự động kiểm tra bằng `verifyShadowJar`.
+5. **[P2 — Ktor + Bukkit] `AN-3` `InstantSqlType` cắt độ chính xác về millisecond:** Cần `truncatedTo(ChronoUnit.MILLIS)` khi so sánh in-memory.
+6. **[P2 — Bukkit/Ktor] `AN-5` Service phải giữ cờ readiness riêng sau `db.open()` + `initSchema()`.**
+
+*Sửa core ở Phase 4:* Không có bug trong core cần vá ngay; giữ core sạch để tập trung Phase 5–6.
 
 ---
 
@@ -506,7 +521,7 @@ internal class TransactionContext(
 | `elydabs.sqlite` | 1 | 259 | 3 | 519 |
 | **Tổng** | **13** | **2,474** | **14** | **3,001** |
 
-- **Tổng số test đã kiểm chứng:** 69 tests ở root (13 classes) + 6 tests ở `examples/ktor` (1 class) = **75 tests** (0 failures, 0 skipped).
+- **Tổng số test đã kiểm chứng:** 69 tests ở root (13 classes) + 6 tests ở `examples/ktor` (1 class) + 5 tests ở `examples/bukkit` (1 class) = **80 tests** (0 failures, 0 skipped).
 - **Dependency & version đang pin:**
   - **Root (`gradle/libs.versions.toml`):**
     - Gradle Wrapper: `9.7.0` (`gradle/wrapper/gradle-wrapper.properties`)
@@ -520,10 +535,10 @@ internal class TransactionContext(
   - **`examples/ktor` (`examples/ktor/gradle/libs.versions.toml`):**
     - `io.ktor:ktor-server-core`, `ktor-server-cio`, `ktor-server-test-host`: `3.6.2` (Maven Central / Ktor official releases)
     - `org.slf4j:slf4j-simple`: `2.0.20` (Maven Central)
-  - **`ADR-0011` cho `examples/bukkit` (chưa commit build):**
+  - **`examples/bukkit` (`examples/bukkit/gradle/libs.versions.toml`):**
     - `io.papermc.paper:paper-api`: `1.21.11-R0.1-SNAPSHOT` (`compileOnly`, nguồn: `https://docs.papermc.io/paper/dev/project-setup/`, `https://repo.papermc.io/repository/maven-public/`)
     - `com.gradleup.shadow`: `9.6.1` (nguồn: `https://gradleup.com/shadow/`, `https://github.com/GradleUp/shadow/releases`)
-- **Kích thước JAR plugin Bukkit:** Chưa đo (`examples/bukkit/` đang WIP untracked, chưa chạy `shadowJar`).
+- **Kích thước JAR plugin Bukkit (`examples/bukkit/build/libs/elydabs-bukkit-example-0.1.0-SNAPSHOT-all.jar`):** **4,098,338 bytes (~3.91 MiB)**, **2,140 entries** (đã relocate `kotlin` & `kotlinx.coroutines`, đã loại `org.xerial:sqlite-jdbc`, đã qua `verifyShadowJar`).
 
 ---
 
