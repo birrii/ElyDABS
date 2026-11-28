@@ -5,6 +5,7 @@ import elydabs.jdbc.StatementCancelSlot
 import elydabs.query.BatchInsertStatement
 import elydabs.query.CommitOutcomeUncertainException
 import elydabs.query.CompiledStatement
+import elydabs.query.ConnectionFailureException
 import elydabs.query.CreateTableStatement
 import elydabs.query.DatabaseClosedException
 import elydabs.query.DeleteBuilder
@@ -309,6 +310,18 @@ class Database internal constructor(val config: DatabaseConfig) {
                     readAcquireTimeout = config.execution.readAcquireTimeout,
                     queryTimeout = config.execution.queryTimeout,
                     baseDispatcher = config.execution.dispatcher,
+                    reopenConnection = { isWriter ->
+                        JdbcAdapter.openSqliteConnection(
+                            path = config.sqlite.path,
+                            enableWal = if (isWriter) config.sqlite.wal else false,
+                            busyTimeout = config.sqlite.busyTimeout,
+                            readOnly = !isWriter,
+                            immediateTransactions = isWriter,
+                            initHook = initHook,
+                        )
+                    },
+                    canReopen = { _state.get() == DatabaseState.OPEN },
+                    onFatalConnectionFailure = { handleFatalConnectionFailure() },
                 )
                 resolvedDialect to execLanes
             }
@@ -386,17 +399,19 @@ class Database internal constructor(val config: DatabaseConfig) {
             if (_state.get() != DatabaseState.OPEN) {
                 throw DatabaseClosedException("Database is ${_state.get()}")
             }
-            return activeLanes.withWriterConnection { conn ->
-                activeLanes.runOnWriterLane(conn) { c, _ ->
+            return activeLanes.withWriterConnection { slot ->
+                val txConn = slot.connection
+                activeLanes.runOnWriterLane(slot) { c, _ ->
                     try {
                         c.autoCommit = false
                     } catch (e: SQLException) {
                         throw TransactionFailureException("Failed to start write transaction: ${e.message}", e, e.sqlState, e.errorCode)
                     }
                 }
-                val tx = ActiveTransaction(conn, isReadOnly = false, lanes = activeLanes)
+                val tx = ActiveTransaction(slot, isReadOnly = false, lanes = activeLanes)
                 val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
                 var committed = false
+                var primaryFailure: Throwable? = null
                 try {
                     val result = withContext(nextCtx) {
                         runTransactionBody(tx) { block() }
@@ -404,7 +419,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                     currentCoroutineContext().ensureActive()
                     tx.deactivateAndAwait()
                     tx.poisonReason?.let { throw TransactionFailureException(it) }
-                    activeLanes.runOnWriterLane(conn) { c, _ ->
+                    activeLanes.runOnWriterLane(slot) { c, _ ->
                         try {
                             c.commit()
                             committed = true
@@ -418,15 +433,20 @@ class Database internal constructor(val config: DatabaseConfig) {
                         }
                     }
                     result
+                } catch (t: Throwable) {
+                    primaryFailure = t
+                    throw t
                 } finally {
                     withContext(NonCancellable) {
                         tx.deactivateAndAwait()
-                        activeLanes.runOnWriterLane(conn) { c, _ ->
-                            if (!committed) {
-                                runCatching { c.rollback() }
-                            }
-                            runCatching { c.autoCommit = true }
-                        }
+                        cleanupTransaction(
+                            activeLanes = activeLanes,
+                            slot = slot,
+                            txConn = txConn,
+                            isWriter = true,
+                            committed = committed,
+                            primaryFailure = primaryFailure,
+                        )
                     }
                 }
             }
@@ -454,8 +474,9 @@ class Database internal constructor(val config: DatabaseConfig) {
             if (_state.get() != DatabaseState.OPEN) {
                 throw DatabaseClosedException("Database is ${_state.get()}")
             }
-            return activeLanes.withReaderConnection { conn ->
-                activeLanes.runOnReaderLane(conn) { c, _ ->
+            return activeLanes.withReaderConnection { slot ->
+                val txConn = slot.connection
+                activeLanes.runOnReaderLane(slot) { c, _ ->
                     try {
                         c.autoCommit = false
                         // Establish WAL read snapshot immediately before block() executes
@@ -463,13 +484,25 @@ class Database internal constructor(val config: DatabaseConfig) {
                             st.executeQuery("SELECT 1 FROM sqlite_master LIMIT 1").close()
                         }
                     } catch (e: SQLException) {
-                        runCatching { c.rollback() }
-                        runCatching { c.autoCommit = true }
-                        throw TransactionFailureException("Failed to start read transaction: ${e.message}", e, e.sqlState, e.errorCode)
+                        val startErr = TransactionFailureException("Failed to start read transaction: ${e.message}", e, e.sqlState, e.errorCode)
+                        try {
+                            c.rollback()
+                            c.autoCommit = true
+                        } catch (cleanupEx: Throwable) {
+                            startErr.addSuppressed(cleanupEx)
+                            try {
+                                activeLanes.replaceDirtyConnection(slot, startErr)
+                            } catch (reopenEx: Throwable) {
+                                reopenEx.addSuppressed(startErr)
+                                throw reopenEx
+                            }
+                        }
+                        throw startErr
                     }
                 }
-                val tx = ActiveTransaction(conn, isReadOnly = true, lanes = activeLanes)
+                val tx = ActiveTransaction(slot, isReadOnly = true, lanes = activeLanes)
                 val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
+                var primaryFailure: Throwable? = null
                 try {
                     val result = withContext(nextCtx) {
                         runTransactionBody(tx) { block() }
@@ -478,13 +511,20 @@ class Database internal constructor(val config: DatabaseConfig) {
                     tx.deactivateAndAwait()
                     tx.poisonReason?.let { throw TransactionFailureException(it) }
                     result
+                } catch (t: Throwable) {
+                    primaryFailure = t
+                    throw t
                 } finally {
                     withContext(NonCancellable) {
                         tx.deactivateAndAwait()
-                        activeLanes.runOnReaderLane(conn) { c, _ ->
-                            runCatching { c.rollback() }
-                            runCatching { c.autoCommit = true }
-                        }
+                        cleanupTransaction(
+                            activeLanes = activeLanes,
+                            slot = slot,
+                            txConn = txConn,
+                            isWriter = !activeLanes.hasDedicatedReaders,
+                            committed = false,
+                            primaryFailure = primaryFailure,
+                        )
                     }
                 }
             }
@@ -512,8 +552,8 @@ class Database internal constructor(val config: DatabaseConfig) {
             if (_state.get() != DatabaseState.OPEN) {
                 throw DatabaseClosedException("Database is ${_state.get()}")
             }
-            return activeLanes.withWriterConnection { conn ->
-                val initialVersion = activeLanes.runOnWriterLane(conn) { c, _ ->
+            return activeLanes.withWriterConnection { slot ->
+                val initialVersion = activeLanes.runOnWriterLane(slot) { c, _ ->
                     readUserVersion(c)
                 }
                 if (initialVersion < 0) {
@@ -535,12 +575,14 @@ class Database internal constructor(val config: DatabaseConfig) {
                 for (step in pending) {
                     currentCoroutineContext().ensureActive()
                     if (step.disableForeignKeys) {
-                        activeLanes.runOnWriterLane(conn) { c, _ ->
+                        activeLanes.runOnWriterLane(slot) { c, _ ->
                             c.createStatement().use { it.execute("PRAGMA foreign_keys = OFF") }
                         }
                     }
+                    var stepPrimaryFailure: Throwable? = null
                     try {
-                        activeLanes.runOnWriterLane(conn) { c, _ ->
+                        val txConn = slot.connection
+                        activeLanes.runOnWriterLane(slot) { c, _ ->
                             try {
                                 c.autoCommit = false
                             } catch (e: SQLException) {
@@ -552,9 +594,10 @@ class Database internal constructor(val config: DatabaseConfig) {
                                 )
                             }
                         }
-                        val tx = ActiveTransaction(conn, isReadOnly = false, lanes = activeLanes)
+                        val tx = ActiveTransaction(slot, isReadOnly = false, lanes = activeLanes)
                         val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
                         var committed = false
+                        var txPrimaryFailure: Throwable? = null
                         try {
                             withContext(nextCtx) {
                                 runTransactionBody(tx) { step.block(scope) }
@@ -562,16 +605,34 @@ class Database internal constructor(val config: DatabaseConfig) {
                             currentCoroutineContext().ensureActive()
                             tx.deactivateAndAwait()
                             tx.poisonReason?.let { throw TransactionFailureException(it) }
-                            activeLanes.runOnWriterLane(conn) { c, _ ->
+                            activeLanes.runOnWriterLane(slot) { c, _ ->
                                 if (step.disableForeignKeys) {
-                                    val violations = checkForeignKeys(c)
+                                    val violations = try {
+                                        checkForeignKeys(c)
+                                    } catch (e: SQLException) {
+                                        throw TransactionFailureException(
+                                            "Failed to run PRAGMA foreign_key_check for migration v${step.version}: ${e.message}",
+                                            e,
+                                            e.sqlState,
+                                            e.errorCode,
+                                        )
+                                    }
                                     if (violations.isNotEmpty()) {
                                         throw MigrationException(
                                             "PRAGMA foreign_key_check failed after migration v${step.version}: ${violations.joinToString("; ")}",
                                         )
                                     }
                                 }
-                                c.createStatement().use { it.execute("PRAGMA user_version = ${step.version}") }
+                                try {
+                                    c.createStatement().use { it.execute("PRAGMA user_version = ${step.version}") }
+                                } catch (e: SQLException) {
+                                    throw TransactionFailureException(
+                                        "Failed to set PRAGMA user_version = ${step.version}: ${e.message}",
+                                        e,
+                                        e.sqlState,
+                                        e.errorCode,
+                                    )
+                                }
                                 try {
                                     c.commit()
                                     committed = true
@@ -586,25 +647,29 @@ class Database internal constructor(val config: DatabaseConfig) {
                             }
                             currentVersion = step.version
                             applied += step.version
+                        } catch (t: Throwable) {
+                            txPrimaryFailure = t
+                            throw t
                         } finally {
                             withContext(NonCancellable) {
                                 tx.deactivateAndAwait()
-                                activeLanes.runOnWriterLane(conn) { c, _ ->
-                                    if (!committed) {
-                                        runCatching { c.rollback() }
-                                    }
-                                    runCatching { c.autoCommit = true }
-                                }
+                                cleanupTransaction(
+                                    activeLanes = activeLanes,
+                                    slot = slot,
+                                    txConn = txConn,
+                                    isWriter = true,
+                                    committed = committed,
+                                    primaryFailure = txPrimaryFailure,
+                                )
                             }
                         }
+                    } catch (t: Throwable) {
+                        stepPrimaryFailure = t
+                        throw t
                     } finally {
                         if (step.disableForeignKeys) {
                             withContext(NonCancellable) {
-                                activeLanes.runOnWriterLane(conn) { c, _ ->
-                                    runCatching {
-                                        c.createStatement().use { it.execute("PRAGMA foreign_keys = ON") }
-                                    }
-                                }
+                                restoreForeignKeysOn(activeLanes, slot, stepPrimaryFailure)
                             }
                         }
                     }
@@ -754,7 +819,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                     throw DatabaseClosedException("Database is ${_state.get()}")
                 }
                 val compiled = compile()
-                activeLanes.withReaderConnection { conn ->
+                activeLanes.withReaderConnection { execSlot ->
                     val disp = activeLanes.readerExecutionDispatcher
                     val enforceReadOnly = !activeLanes.hasDedicatedReaders
                     val slot = StatementCancelSlot()
@@ -765,15 +830,17 @@ class Database internal constructor(val config: DatabaseConfig) {
                         }
                     }
                     var queryOnlyEnabled = false
+                    val openedConn = execSlot.connection
                     var ps: java.sql.PreparedStatement? = null
                     var rs: java.sql.ResultSet? = null
+                    var primaryFailure: Throwable? = null
                     try {
                         val opened = withContext(disp) {
                             if (enforceReadOnly) {
-                                conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
+                                openedConn.createStatement().use { it.execute("PRAGMA query_only = ON") }
                                 queryOnlyEnabled = true
                             }
-                            JdbcAdapter.openStreamingQuery(conn, compiled, slot)
+                            JdbcAdapter.openStreamingQuery(openedConn, compiled, slot)
                         }
                         ps = opened.first
                         rs = opened.second
@@ -784,16 +851,69 @@ class Database internal constructor(val config: DatabaseConfig) {
                             } ?: break
                             emit(mapper(snapshot))
                         }
+                    } catch (t: Throwable) {
+                        primaryFailure = t
+                        throw t
                     } finally {
                         cancelHandle.dispose()
                         activeLanes.unregisterActiveSlot(slot)
                         withContext(NonCancellable + disp) {
                             slot.detach()
-                            runCatching { rs?.close() }
-                            runCatching { ps?.close() }
-                            if (queryOnlyEnabled) {
-                                runCatching {
-                                    conn.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+                            val cleanupErrors = mutableListOf<Throwable>()
+                            try {
+                                rs?.close()
+                            } catch (t: Throwable) {
+                                cleanupErrors += t
+                            }
+                            try {
+                                ps?.close()
+                            } catch (t: Throwable) {
+                                cleanupErrors += t
+                            }
+                            if (queryOnlyEnabled && execSlot.connection === openedConn) {
+                                try {
+                                    openedConn.createStatement().use { it.execute("PRAGMA query_only = OFF") }
+                                } catch (t: Throwable) {
+                                    cleanupErrors += t
+                                }
+                            }
+                            if (cleanupErrors.isNotEmpty()) {
+                                val first = cleanupErrors.first()
+                                for (i in 1 until cleanupErrors.size) {
+                                    first.addSuppressed(cleanupErrors[i])
+                                }
+                                val wrapped = ConnectionFailureException(
+                                    "Failed to clean up streaming query: ${first.message}",
+                                    first,
+                                    (first as? SQLException)?.sqlState,
+                                    (first as? SQLException)?.errorCode,
+                                )
+                                try {
+                                    activeLanes.replaceDirtyConnection(execSlot, wrapped)
+                                } catch (reopenEx: Throwable) {
+                                    if (primaryFailure is CancellationException) {
+                                        primaryFailure.addSuppressed(reopenEx)
+                                        return@withContext
+                                    }
+                                    primaryFailure?.let { reopenEx.addSuppressed(it) }
+                                    throw reopenEx
+                                }
+                                if (primaryFailure != null) {
+                                    primaryFailure.addSuppressed(wrapped)
+                                } else {
+                                    throw wrapped
+                                }
+                            } else if (execSlot.connection === openedConn && runCatching { openedConn.isClosed }.getOrDefault(true)) {
+                                val closedCause = ConnectionFailureException("Streaming SQLite connection was closed")
+                                try {
+                                    activeLanes.replaceDirtyConnection(execSlot, closedCause)
+                                } catch (reopenEx: Throwable) {
+                                    if (primaryFailure is CancellationException) {
+                                        primaryFailure.addSuppressed(reopenEx)
+                                        return@withContext
+                                    }
+                                    primaryFailure?.let { reopenEx.addSuppressed(it) }
+                                    throw reopenEx
                                 }
                             }
                         }
@@ -906,6 +1026,102 @@ class Database internal constructor(val config: DatabaseConfig) {
             }
             throw e
         }
+    }
+
+    private suspend fun cleanupTransaction(
+        activeLanes: ExecutionLanes,
+        slot: ConnectionSlot,
+        txConn: Connection,
+        isWriter: Boolean,
+        committed: Boolean,
+        primaryFailure: Throwable?,
+    ) {
+        if (slot.connection !== txConn) return
+        val runOnLane: suspend (ConnectionSlot, (Connection, StatementCancelSlot) -> Unit) -> Unit =
+            if (isWriter) { s, b -> activeLanes.runOnWriterLane(s, block = b) }
+            else { s, b -> activeLanes.runOnReaderLane(s, block = b) }
+        try {
+            runOnLane(slot) { c, _ ->
+                val cleanupErrors = mutableListOf<Throwable>()
+                if (!committed) {
+                    try {
+                        c.rollback()
+                    } catch (t: Throwable) {
+                        cleanupErrors += t
+                    }
+                }
+                try {
+                    c.autoCommit = true
+                } catch (t: Throwable) {
+                    cleanupErrors += t
+                }
+                if (cleanupErrors.isNotEmpty()) {
+                    val first = cleanupErrors.first()
+                    for (i in 1 until cleanupErrors.size) {
+                        first.addSuppressed(cleanupErrors[i])
+                    }
+                    throw first
+                }
+            }
+        } catch (cleanupEx: Throwable) {
+            val wrapped = TransactionFailureException(
+                "Failed to clean up ${if (isWriter) "write" else "read"} transaction: ${cleanupEx.message}",
+                cleanupEx,
+                (cleanupEx as? SQLException)?.sqlState,
+                (cleanupEx as? SQLException)?.errorCode,
+            )
+            handleCleanupFailure(activeLanes, slot, wrapped, primaryFailure)
+        }
+    }
+
+    private suspend fun restoreForeignKeysOn(
+        activeLanes: ExecutionLanes,
+        slot: ConnectionSlot,
+        primaryFailure: Throwable?,
+    ) {
+        try {
+            activeLanes.runOnWriterLane(slot) { c, _ ->
+                c.createStatement().use { it.execute("PRAGMA foreign_keys = ON") }
+            }
+        } catch (cleanupEx: Throwable) {
+            val wrapped = ConnectionFailureException(
+                "Failed to restore PRAGMA foreign_keys = ON: ${cleanupEx.message}",
+                cleanupEx,
+                (cleanupEx as? SQLException)?.sqlState,
+                (cleanupEx as? SQLException)?.errorCode,
+            )
+            handleCleanupFailure(activeLanes, slot, wrapped, primaryFailure)
+        }
+    }
+
+    private fun handleCleanupFailure(
+        activeLanes: ExecutionLanes,
+        slot: ConnectionSlot,
+        wrappedCleanup: Throwable,
+        primaryFailure: Throwable?,
+    ) {
+        try {
+            activeLanes.replaceDirtyConnection(slot, wrappedCleanup)
+        } catch (reopenEx: Throwable) {
+            if (primaryFailure is CancellationException) {
+                primaryFailure.addSuppressed(reopenEx)
+                return
+            }
+            primaryFailure?.let { reopenEx.addSuppressed(it) }
+            throw reopenEx
+        }
+        if (primaryFailure != null) {
+            primaryFailure.addSuppressed(wrappedCleanup)
+        } else {
+            throw wrappedCleanup
+        }
+    }
+
+    private fun handleFatalConnectionFailure() {
+        _state.set(DatabaseState.CLOSED)
+        lanes?.cancelAllActiveStatements()
+        lanes?.closeAllConnectionsBlocking()
+        closeCompletion.get()?.complete(Unit)
     }
 
     private fun requireOpenLanes(): ExecutionLanes {

@@ -1,6 +1,7 @@
 package elydabs.runtime
 
 import elydabs.jdbc.StatementCancelSlot
+import elydabs.query.ConnectionFailureException
 import elydabs.query.LockTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -21,10 +22,16 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.sql.Connection
+import java.sql.SQLException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
+
+internal class ConnectionSlot(
+    @Volatile var connection: Connection,
+    val isWriter: Boolean,
+)
 
 /**
  * Runs [block] and invokes [onCancel] immediately when the enclosing coroutine enters the
@@ -55,27 +62,34 @@ internal suspend inline fun <R> withImmediateCancelHook(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class ExecutionLanes(
-    private val writerConnection: Connection,
-    private val readerConnections: List<Connection>,
+    writerConnection: Connection,
+    readerConnections: List<Connection>,
     private val writeAcquireTimeout: Duration,
     private val readAcquireTimeout: Duration,
     private val queryTimeout: Duration,
     baseDispatcher: CoroutineDispatcher,
+    private val reopenConnection: (isWriter: Boolean) -> Connection = {
+        throw ConnectionFailureException("Connection reopening is not configured")
+    },
+    private val canReopen: () -> Boolean = { false },
+    private val onFatalConnectionFailure: () -> Unit = {},
 ) {
+    private val writerSlot = ConnectionSlot(writerConnection, isWriter = true)
+    private val readerSlots = readerConnections.map { ConnectionSlot(it, isWriter = false) }
     private val writerMutex = Mutex()
     private val writerDispatcher = baseDispatcher.limitedParallelism(1)
 
     private val readerSemaphore: Semaphore? =
-        if (readerConnections.isNotEmpty()) Semaphore(readerConnections.size) else null
-    private val idleReaders: ConcurrentLinkedQueue<Connection> = ConcurrentLinkedQueue(readerConnections)
+        if (readerSlots.isNotEmpty()) Semaphore(readerSlots.size) else null
+    private val idleReaders: ConcurrentLinkedQueue<ConnectionSlot> = ConcurrentLinkedQueue(readerSlots)
     private val readerDispatcher: CoroutineDispatcher? =
-        if (readerConnections.isNotEmpty()) baseDispatcher.limitedParallelism(readerConnections.size) else null
+        if (readerSlots.isNotEmpty()) baseDispatcher.limitedParallelism(readerSlots.size) else null
 
     private val activeSlots = ConcurrentHashMap.newKeySet<StatementCancelSlot>()
 
     val isWriterLocked: Boolean get() = writerMutex.isLocked
     val availableReaderPermits: Int get() = readerSemaphore?.availablePermits ?: 0
-    val totalConnections: Int get() = 1 + readerConnections.size
+    val totalConnections: Int get() = 1 + readerSlots.size
     val hasDedicatedReaders: Boolean get() = readerDispatcher != null
     val readerExecutionDispatcher: CoroutineDispatcher get() = readerDispatcher ?: writerDispatcher
 
@@ -88,9 +102,9 @@ internal class ExecutionLanes(
     }
 
     suspend fun <R> withWriter(block: (Connection, StatementCancelSlot) -> R): R =
-        withWriterConnection { conn -> runOnLane(writerDispatcher, conn, enforceReadOnly = false, block = block) }
+        withWriterConnection { slot -> runOnLane(writerDispatcher, slot, enforceReadOnly = false, block = block) }
 
-    suspend fun <R> withWriterConnection(block: suspend (Connection) -> R): R {
+    suspend fun <R> withWriterConnection(block: suspend (ConnectionSlot) -> R): R {
         currentCoroutineContext().ensureActive()
         try {
             withTimeout(writeAcquireTimeout) { writerMutex.lock() }
@@ -99,19 +113,19 @@ internal class ExecutionLanes(
             throw LockTimeoutException("Timed out after $writeAcquireTimeout waiting for writer lane", e)
         }
         try {
-            return block(writerConnection)
+            return block(writerSlot)
         } finally {
             writerMutex.unlock()
         }
     }
 
     suspend fun <R> withReader(block: (Connection, StatementCancelSlot) -> R): R =
-        withReaderConnection { conn ->
+        withReaderConnection { slot ->
             val disp = readerDispatcher ?: writerDispatcher
-            runOnLane(disp, conn, enforceReadOnly = (readerDispatcher == null), block = block)
+            runOnLane(disp, slot, enforceReadOnly = (readerDispatcher == null), block = block)
         }
 
-    suspend fun <R> withReaderConnection(block: suspend (Connection) -> R): R {
+    suspend fun <R> withReaderConnection(block: suspend (ConnectionSlot) -> R): R {
         val sem = readerSemaphore ?: return withWriterConnection(block)
         currentCoroutineContext().ensureActive()
         try {
@@ -120,46 +134,67 @@ internal class ExecutionLanes(
             if (!currentCoroutineContext().isActive) throw e
             throw LockTimeoutException("Timed out after $readAcquireTimeout waiting for reader lane", e)
         }
-        val conn = idleReaders.poll() ?: run {
+        val slot = idleReaders.poll() ?: run {
             sem.release()
             throw IllegalStateException("Reader permit acquired but no idle reader connection available")
         }
         try {
-            return block(conn)
+            return block(slot)
         } finally {
-            idleReaders.offer(conn)
+            idleReaders.offer(slot)
             sem.release()
         }
     }
 
     suspend fun <R> runOnWriterLane(
-        connection: Connection,
+        slot: ConnectionSlot,
         enforceReadOnly: Boolean = false,
         block: (Connection, StatementCancelSlot) -> R,
-    ): R = runOnLane(writerDispatcher, connection, enforceReadOnly = enforceReadOnly, block = block)
+    ): R = runOnLane(writerDispatcher, slot, enforceReadOnly = enforceReadOnly, block = block)
 
     suspend fun <R> runOnReaderLane(
-        connection: Connection,
+        slot: ConnectionSlot,
         enforceReadOnly: Boolean = false,
         block: (Connection, StatementCancelSlot) -> R,
-    ): R = runOnLane(readerDispatcher ?: writerDispatcher, connection, enforceReadOnly = enforceReadOnly, block = block)
+    ): R = runOnLane(readerDispatcher ?: writerDispatcher, slot, enforceReadOnly = enforceReadOnly, block = block)
+
+    internal fun replaceDirtyConnection(slot: ConnectionSlot, cause: Throwable) {
+        runCatching { slot.connection.close() }.onFailure { cause.addSuppressed(it) }
+        if (!canReopen()) {
+            return
+        }
+        val fresh = try {
+            reopenConnection(slot.isWriter)
+        } catch (reopenEx: Throwable) {
+            reopenEx.addSuppressed(cause)
+            onFatalConnectionFailure()
+            throw if (reopenEx is ConnectionFailureException) {
+                reopenEx
+            } else {
+                ConnectionFailureException("Failed to reopen SQLite connection: ${reopenEx.message}", reopenEx)
+            }
+        }
+        slot.connection = fresh
+    }
 
     private suspend fun <R> runOnLane(
         dispatcher: CoroutineDispatcher,
-        connection: Connection,
+        slot: ConnectionSlot,
         enforceReadOnly: Boolean = false,
         block: (Connection, StatementCancelSlot) -> R,
     ): R {
-        val slot = StatementCancelSlot()
-        activeSlots.add(slot)
+        val cancelSlot = StatementCancelSlot()
+        activeSlots.add(cancelSlot)
         var queryOnlyEnabled = false
+        val initialConn = slot.connection
+        var primaryFailure: Throwable? = null
         return try {
-            withImmediateCancelHook(onCancel = { slot.cancel() }) {
+            withImmediateCancelHook(onCancel = { cancelSlot.cancel() }) {
                 coroutineScope {
                     val timeoutJob = if (queryTimeout.isPositive()) {
                         launch(Dispatchers.Default) {
                             delay(queryTimeout)
-                            slot.timeout()
+                            cancelSlot.timeout()
                         }
                     } else {
                         null
@@ -167,25 +202,50 @@ internal class ExecutionLanes(
                     try {
                         withContext(dispatcher) {
                             if (enforceReadOnly) {
-                                connection.createStatement().use { st ->
+                                initialConn.createStatement().use { st ->
                                     st.execute("PRAGMA query_only = ON")
                                 }
                                 queryOnlyEnabled = true
                             }
-                            block(connection, slot)
+                            block(initialConn, cancelSlot)
                         }
                     } finally {
                         timeoutJob?.cancel()
                     }
                 }
             }
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
-            activeSlots.remove(slot)
-            if (queryOnlyEnabled) {
+            activeSlots.remove(cancelSlot)
+            if (queryOnlyEnabled && slot.connection === initialConn) {
                 withContext(NonCancellable + dispatcher) {
-                    runCatching {
-                        connection.createStatement().use { st ->
+                    try {
+                        initialConn.createStatement().use { st ->
                             st.execute("PRAGMA query_only = OFF")
+                        }
+                    } catch (cleanupEx: Throwable) {
+                        val wrapped = ConnectionFailureException(
+                            "Failed to restore PRAGMA query_only = OFF: ${cleanupEx.message}",
+                            cleanupEx,
+                            (cleanupEx as? SQLException)?.sqlState,
+                            (cleanupEx as? SQLException)?.errorCode,
+                        )
+                        try {
+                            replaceDirtyConnection(slot, wrapped)
+                        } catch (reopenEx: Throwable) {
+                            if (primaryFailure is CancellationException) {
+                                primaryFailure.addSuppressed(reopenEx)
+                                return@withContext
+                            }
+                            primaryFailure?.let { reopenEx.addSuppressed(it) }
+                            throw reopenEx
+                        }
+                        if (primaryFailure != null) {
+                            primaryFailure.addSuppressed(wrapped)
+                        } else {
+                            throw wrapped
                         }
                     }
                 }
@@ -201,10 +261,14 @@ internal class ExecutionLanes(
 
     suspend fun closeAllConnections() {
         withContext(NonCancellable + writerDispatcher) {
-            runCatching { writerConnection.close() }
-            for (reader in readerConnections) {
-                runCatching { reader.close() }
-            }
+            closeAllConnectionsBlocking()
+        }
+    }
+
+    internal fun closeAllConnectionsBlocking() {
+        runCatching { writerSlot.connection.close() }
+        for (readerSlot in readerSlots) {
+            runCatching { readerSlot.connection.close() }
         }
     }
 }

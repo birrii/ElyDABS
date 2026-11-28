@@ -11,7 +11,7 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 internal class ActiveTransaction(
-    val connection: Connection,
+    val slot: ConnectionSlot,
     val isReadOnly: Boolean,
     private val lanes: ExecutionLanes,
 ) {
@@ -87,9 +87,9 @@ internal class ActiveTransaction(
             }
             val result = try {
                 if (isReadOnly) {
-                    lanes.runOnReaderLane(connection, enforceReadOnly = !lanes.hasDedicatedReaders, block = guardedBlock)
+                    lanes.runOnReaderLane(slot, enforceReadOnly = !lanes.hasDedicatedReaders, block = guardedBlock)
                 } else {
-                    lanes.runOnWriterLane(connection, enforceReadOnly = !isWrite, block = guardedBlock)
+                    lanes.runOnWriterLane(slot, enforceReadOnly = !isWrite, block = guardedBlock)
                 }
             } catch (t: Throwable) {
                 when {
