@@ -7,6 +7,7 @@ import elydabs.query.eq
 import elydabs.query.plus
 import elydabs.query.requireAffectedRows
 import elydabs.runtime.Database
+import elydabs.runtime.migrations
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
@@ -50,9 +51,37 @@ class UserService(
     }
 
     suspend fun initSchema() {
-        db.transaction {
-            users.createIfAbsent()
-            auditEvents.createIfAbsent()
+        db.migrate(SCHEMA_MIGRATIONS)
+    }
+
+    companion object {
+        val SCHEMA_MIGRATIONS = migrations {
+            version(1) {
+                execute(
+                    """
+                    CREATE TABLE users (
+                        username TEXT NOT NULL CHECK (length(username) <= 64),
+                        display_name TEXT NOT NULL CHECK (length(display_name) <= 100),
+                        login_count INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (username)
+                    )
+                    """.trimIndent(),
+                )
+                execute(
+                    """
+                    CREATE TABLE audit_events (
+                        id TEXT NOT NULL,
+                        username TEXT NOT NULL CHECK (length(username) <= 64),
+                        action TEXT NOT NULL CHECK (length(action) <= 64),
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (id),
+                        FOREIGN KEY (username) REFERENCES users(username)
+                    )
+                    """.trimIndent(),
+                )
+                execute("CREATE INDEX idx_audit_events_user_created ON audit_events(username, created_at, id)")
+            }
         }
     }
 

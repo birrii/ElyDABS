@@ -12,6 +12,7 @@ import elydabs.query.or
 import elydabs.query.plus
 import elydabs.query.requireAffectedRows
 import elydabs.runtime.Database
+import elydabs.runtime.migrations
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
@@ -59,11 +60,7 @@ class HomeEconomyService(
         if (!allowed) throw ServiceShuttingDownException("HomeEconomyService is shutting down")
         db.open()
         try {
-            db.transaction {
-                accounts.createIfAbsent()
-                homes.createIfAbsent()
-                ledger.createIfAbsent()
-            }
+            db.migrate(SCHEMA_MIGRATIONS)
             _ready.set(true)
         } catch (t: Throwable) {
             withContext(NonCancellable) {
@@ -367,5 +364,53 @@ class HomeEconomyService(
     companion object {
         const val MAX_HOME_NAME_LENGTH = 32
         private val HOME_NAME_PATTERN = Regex("^[a-z0-9_-]+$")
+
+        val SCHEMA_MIGRATIONS = migrations {
+            version(1) {
+                execute(
+                    """
+                    CREATE TABLE accounts (
+                        uuid TEXT NOT NULL,
+                        name TEXT NOT NULL CHECK (length(name) <= 16),
+                        balance INTEGER NOT NULL DEFAULT 0,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (uuid)
+                    )
+                    """.trimIndent(),
+                )
+                execute(
+                    """
+                    CREATE TABLE homes (
+                        owner TEXT NOT NULL,
+                        name TEXT NOT NULL CHECK (length(name) <= 32),
+                        world TEXT NOT NULL CHECK (length(world) <= 64),
+                        x REAL NOT NULL,
+                        y REAL NOT NULL,
+                        z REAL NOT NULL,
+                        yaw REAL NOT NULL,
+                        pitch REAL NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY (owner, name)
+                    )
+                    """.trimIndent(),
+                )
+                execute("CREATE INDEX idx_homes_owner ON homes(owner)")
+                execute(
+                    """
+                    CREATE TABLE ledger (
+                        id TEXT NOT NULL,
+                        sender_uuid TEXT NOT NULL,
+                        receiver_uuid TEXT NOT NULL,
+                        amount INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL,
+                        PRIMARY KEY (id),
+                        FOREIGN KEY (sender_uuid) REFERENCES accounts(uuid),
+                        FOREIGN KEY (receiver_uuid) REFERENCES accounts(uuid)
+                    )
+                    """.trimIndent(),
+                )
+                execute("CREATE INDEX idx_ledger_created ON ledger(created_at, id)")
+            }
+        }
     }
 }
