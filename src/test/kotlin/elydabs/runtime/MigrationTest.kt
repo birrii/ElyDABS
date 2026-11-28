@@ -3,19 +3,27 @@ package elydabs.runtime
 import elydabs.query.ConstraintViolationException
 import elydabs.query.MigrationException
 import elydabs.query.TransactionFailureException
+import elydabs.query.TransactionTimeoutException
 import elydabs.query.eq
 import elydabs.schema.Table
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 class MigrationTest {
@@ -404,6 +412,112 @@ class MigrationTest {
 
             val saved = items.select { where { ItemsTable.id eq 1L } }.singleOrNull()
             assertEquals("v2-written", saved?.get(ItemsTable.versionTag))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `P2 - slow migration step exceeding transactionTimeout succeeds under migrationTimeout per step`() = runRealTimeTest {
+        assertEquals(5.minutes, ExecutionConfig().migrationTimeout)
+        assertFailsWith<IllegalArgumentException> {
+            ExecutionConfig(migrationTimeout = (-1).milliseconds)
+        }
+
+        val db = database {
+            sqlite(tempDir.resolve("p2_migration_succeeds.db"))
+            execution {
+                transactionTimeout = 80.milliseconds
+                migrationTimeout = 5.seconds
+            }
+        }
+        db.open()
+        try {
+            val plan = migrations {
+                version(1) {
+                    delay(120.milliseconds)
+                    execute("CREATE TABLE step_one (id INTEGER PRIMARY KEY)")
+                }
+                version(2) {
+                    delay(120.milliseconds)
+                    execute("CREATE TABLE step_two (id INTEGER PRIMARY KEY)")
+                }
+            }
+
+            val report = db.migrate(plan)
+            assertEquals(MigrationReport(0, 2, listOf(1, 2)), report)
+            assertEquals(2, db.query("PRAGMA user_version").singleOrNull()?.int("user_version"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `P2 - migration step exceeding timeout fails with TransactionTimeoutException, poisons tx, rolls back user_version, restores foreign_keys ON, and next write works`() = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("p2_migration_timeout.db"))
+            execution {
+                transactionTimeout = 5.seconds
+                migrationTimeout = 5.seconds
+            }
+        }
+        db.open()
+        try {
+            assertFailsWith<IllegalArgumentException> {
+                db.migrate(migrations {}, timeout = (-1).milliseconds)
+            }
+
+            var nonCancellablePoisonError: Throwable? = null
+            val plan = migrations {
+                version(1, disableForeignKeys = true) {
+                    execute("CREATE TABLE should_rollback (id INTEGER PRIMARY KEY)")
+                    try {
+                        delay(5.seconds)
+                    } finally {
+                        withContext(NonCancellable) {
+                            try {
+                                execute("CREATE TABLE must_not_run_after_timeout (id INTEGER PRIMARY KEY)")
+                            } catch (t: Throwable) {
+                                nonCancellablePoisonError = t
+                            }
+                        }
+                    }
+                }
+            }
+
+            assertFailsWith<TransactionTimeoutException> {
+                db.migrate(plan, timeout = 80.milliseconds)
+            }
+
+            assertTrue(
+                nonCancellablePoisonError is TransactionFailureException,
+                "Timed-out migration tx must be poisoned against post-timeout writes, got $nonCancellablePoisonError",
+            )
+            assertEquals(0, db.query("PRAGMA user_version").singleOrNull()?.int("user_version"))
+            val tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'").toList()
+            assertTrue(tables.isEmpty(), "Timed-out migration DDL must roll back")
+
+            val fkAfter = db.runOnWriterForTest { c, _ ->
+                c.createStatement().use { st -> st.executeQuery("PRAGMA foreign_keys").use { rs -> rs.next(); rs.getInt(1) } }
+            }
+            assertEquals(1, fkAfter, "PRAGMA foreign_keys = ON must be restored after migration timeout")
+
+            // Next write succeeds cleanly
+            db.execute("CREATE TABLE healthy_after (id INTEGER PRIMARY KEY)")
+            db.execute("INSERT INTO healthy_after (id) VALUES (?)", 42L)
+            assertEquals(1L, db.query("SELECT COUNT(*) AS c FROM healthy_after").singleOrNull()?.long("c"))
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+
+            // Duration.ZERO disables per-step timeout
+            val zeroTimeoutPlan = migrations {
+                version(1) {
+                    delay(20.milliseconds)
+                    execute("CREATE TABLE zero_timeout_ok (id INTEGER PRIMARY KEY)")
+                }
+            }
+            val zeroReport = db.migrate(zeroTimeoutPlan, timeout = Duration.ZERO)
+            assertEquals(MigrationReport(0, 1, listOf(1)), zeroReport)
         } finally {
             db.close()
         }

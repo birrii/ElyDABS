@@ -738,7 +738,7 @@ class TransactionTest {
                 items.select { where { Items.id eq 2 } }.singleOrNull()?.get(Items.label)
             })
 
-            // migrate also enforces transactionTimeout and rolls back user_version
+            // migrate enforces per-step migrationTimeout/timeout and rolls back user_version
             val plan = migrations {
                 version(1) {
                     db.execute("""CREATE TABLE "mig_test" ("id" INTEGER PRIMARY KEY)""")
@@ -746,7 +746,7 @@ class TransactionTest {
                 }
             }
             assertFailsWith<TransactionTimeoutException> {
-                db.migrate(plan)
+                db.migrate(plan, timeout = 100.milliseconds)
             }
             assertEquals(0, db.query("PRAGMA user_version").map { it.int("user_version") }.singleOrNull())
 

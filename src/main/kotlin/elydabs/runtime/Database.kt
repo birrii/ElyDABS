@@ -66,6 +66,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.logging.Level
 import java.util.logging.Logger
+import kotlin.time.Duration
 
 fun database(block: DatabaseConfigBuilder.() -> Unit): Database =
     Database(DatabaseConfigBuilder().apply(block).build())
@@ -546,7 +547,19 @@ class Database internal constructor(val config: DatabaseConfig) {
         }
     }
 
-    suspend fun migrate(migrations: Migrations): MigrationReport {
+    /**
+     * Applies pending forward-only schema migrations using `PRAGMA user_version`.
+     *
+     * [timeout] applies **per migration step (version)** rather than across the entire catchup run,
+     * so multi-step catchups are not starved and large schema upgrades are not cut off by
+     * `ExecutionConfig.transactionTimeout`. Defaults to `config.execution.migrationTimeout` (`5.minutes`);
+     * pass `Duration.ZERO` to disable the per-step timeout.
+     */
+    suspend fun migrate(
+        migrations: Migrations,
+        timeout: Duration = config.execution.migrationTimeout,
+    ): MigrationReport {
+        require(!timeout.isNegative()) { "migration timeout must be non-negative: $timeout" }
         currentCoroutineContext().ensureActive()
         ensureNotInFlowCollection("migrate()")
         val existingCtx = currentCoroutineContext()[TransactionContext]
@@ -615,7 +628,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                         var txPrimaryFailure: Throwable? = null
                         try {
                             withContext(nextCtx) {
-                                runTransactionBody(tx) { step.block(scope) }
+                                runTransactionBody(tx, timeout = timeout) { step.block(scope) }
                             }
                             currentCoroutineContext().ensureActive()
                             tx.deactivateAndAwait()
@@ -1013,9 +1026,9 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     private suspend inline fun <R> runTransactionBody(
         tx: ActiveTransaction,
+        timeout: Duration = config.execution.transactionTimeout,
         crossinline block: suspend () -> R,
     ): R {
-        val timeout = config.execution.transactionTimeout
         val cancelReason = "Transaction aborted after cancellation; rollback required"
         if (!timeout.isPositive()) {
             return withImmediateCancelHook(onCancel = { tx.poison(cancelReason) }) {

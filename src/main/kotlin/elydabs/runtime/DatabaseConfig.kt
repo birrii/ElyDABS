@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import java.nio.file.Path
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 enum class DatabaseState { NEW, OPENING, OPEN, CLOSING, CLOSED }
@@ -26,6 +27,7 @@ data class ExecutionConfig(
     val readAcquireTimeout: Duration = 10.seconds,
     val queryTimeout: Duration = 10.seconds,
     val transactionTimeout: Duration = 30.seconds,
+    val migrationTimeout: Duration = 5.minutes,
     val closeTimeout: Duration = 5.seconds,
     val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -34,6 +36,7 @@ data class ExecutionConfig(
         require(readAcquireTimeout.isPositive()) { "readAcquireTimeout must be positive: $readAcquireTimeout" }
         require(!queryTimeout.isNegative()) { "queryTimeout must be non-negative: $queryTimeout" }
         require(!transactionTimeout.isNegative()) { "transactionTimeout must be non-negative: $transactionTimeout" }
+        require(!migrationTimeout.isNegative()) { "migrationTimeout must be non-negative: $migrationTimeout" }
         require(!closeTimeout.isNegative()) { "closeTimeout must be non-negative: $closeTimeout" }
     }
 }
@@ -58,11 +61,20 @@ class ExecutionConfigBuilder internal constructor() {
     var readAcquireTimeout: Duration = 10.seconds
     var queryTimeout: Duration = 10.seconds
     var transactionTimeout: Duration = 30.seconds
+    var migrationTimeout: Duration = 5.minutes
     var closeTimeout: Duration = 5.seconds
     var dispatcher: CoroutineDispatcher = Dispatchers.IO
 
     internal fun build(): ExecutionConfig =
-        ExecutionConfig(writeAcquireTimeout, readAcquireTimeout, queryTimeout, transactionTimeout, closeTimeout, dispatcher)
+        ExecutionConfig(
+            writeAcquireTimeout = writeAcquireTimeout,
+            readAcquireTimeout = readAcquireTimeout,
+            queryTimeout = queryTimeout,
+            transactionTimeout = transactionTimeout,
+            migrationTimeout = migrationTimeout,
+            closeTimeout = closeTimeout,
+            dispatcher = dispatcher,
+        )
 }
 
 @ElyDabsDsl
