@@ -783,7 +783,7 @@ suspend fun handleRank(guildId: Long, userId: Long, responder: DeferredInteracti
 - `src/main/kotlin/elydabs/jdbc/` — `JdbcAdapter` and statement cancellation slots
 - `src/main/kotlin/elydabs/runtime/` — `Database`, `ExecutionLanes`, `TransactionRunner`, `MigrationRunner`, `StreamingRunner`, `Observability`, `SchemaInspector`, `ReadOnlySqlGuard`, `ExecutionSqlGuard`
 - `examples/` — Standalone Gradle consumers (`ktor`, `bukkit`, `kord`)
-- `docs/` — Design intent ([DATABASE_DESIGN.md](DATABASE_DESIGN.md)), ADR index ([docs/adr/README.md](docs/adr/README.md)), implementation and hardening reports ([docs/REPORT.md](docs/REPORT.md), [docs/HARDENING.md](docs/HARDENING.md), [docs/POLISH.md](docs/POLISH.md))
+- `docs/` — Design intent ([docs/DATABASE_DESIGN.md](docs/DATABASE_DESIGN.md)), ADR index ([docs/adr/README.md](docs/adr/README.md)), implementation and hardening reports ([docs/REPORT.md](docs/REPORT.md), [docs/HARDENING.md](docs/HARDENING.md), [docs/POLISH.md](docs/POLISH.md))
 
 ---
 
