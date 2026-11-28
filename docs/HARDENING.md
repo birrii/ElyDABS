@@ -1,6 +1,6 @@
 # Báo cáo Hardening ElyDABS (H1–H10)
 
-> **Trạng thái hiện tại:** Đang thực hiện đợt Hardening sau review từ baseline `721eed2`. Đã hoàn tất và hợp nhất lên `main`: **H7**, **H2**, **H5**, **H8**, **H9** (đo xong). Đang hoàn tất **H1, H3, H4, H6** và chạy stress **H10**.
+> **Trạng thái hiện tại:** Đã hoàn tất hợp nhất và kiểm chứng **H1–H9** trên `main` (`3e562bd`); đang chờ kết quả chạy stress 50x (**H10**).
 
 ---
 
@@ -8,20 +8,54 @@
 
 | Mục | Mô tả | Trạng thái | Kết luận / Tóm tắt kiểm chứng | Commit trên `main` |
 |---|---|---|---|---|
-| **H1** | Interrupt trong write transaction | `IN_PROGRESS` | Đang thực nghiệm `sqlite-jdbc 3.54.1.0` & triển khai poison `ActiveTransaction` | — |
+| **H1** | Interrupt trong write transaction | `DONE` | Thực nghiệm xác nhận interrupt `INSERT`/`UPDATE`/`DELETE` (`SQLITE_INTERRUPT` = 9) gây **implicit full-tx rollback** trong SQLite trong khi `conn.autoCommit` giữ `false` (khiến write sau chạy autocommit!). Đã thêm `ActiveTransaction.poison(...)` + `withImmediateCancelHook` (`ADR-0013`). | `cc38a1a` |
 | **H2** | Raw SQL phá trạng thái (`db.execute` & `db.query`) | `DONE` | Thực nghiệm xác nhận `PRAGMA query_only=ON` **vẫn cho phép** `BEGIN`, `SAVEPOINT`/`RELEASE`, `COMMIT`/`END`/`ROLLBACK`, `PRAGMA query_only=OFF`, `PRAGMA foreign_keys=OFF`, `PRAGMA journal_mode=DELETE`, `PRAGMA busy_timeout`, `ATTACH`/`DETACH`. Đã chặn qua `ExecutionSqlGuard` + `ReadOnlySqlGuard` (`ADR-0015`). | `067c0a2` |
-| **H3** | `transactionTimeout` trong `ExecutionConfig` | `IN_PROGRESS` | Đang triển khai & test timeout trên `transaction`/`readTransaction`/`migrate` | — |
-| **H4** | Cleanup bị nuốt lỗi (`rollback`/`autoCommit=true`/PRAGMA) | `IN_PROGRESS` | Đang triển khai xử lý lỗi cleanup & test xác định | — |
+| **H3** | `transactionTimeout` trong `ExecutionConfig` | `DONE` | Thêm `transactionTimeout: Duration = 30.seconds` (`Duration.ZERO` tắt) + `TransactionTimeoutException : TransactionFailureException`, áp dụng cho `transaction`, `readTransaction`, `migrate`. Hủy block, poison tx, rollback, writer kế tiếp chạy bình thường. | `f305071` |
+| **H4** | Cleanup bị nuốt lỗi (`rollback`/`autoCommit=true`/PRAGMA) | `DONE` | Bỏ `runCatching` nuốt lỗi ở `transaction`, `readTransaction`, `migrate`, `ExecutionLanes`, `asFlow`. Thêm `ConnectionSlot` + `replaceDirtyConnection` (đóng & mở lại connection sạch, hoặc chuyển `Database` sang `CLOSED` nếu mở lại thất bại, `ADR-0014`). | `557670a` |
 | **H5** | Flow gọi lại database (`wal=false` & `wal=true, N` flows) | `DONE` | Tái hiện deadlock `LockTimeoutException` ở cả 2 kịch bản. Sửa bằng `activeFlowJobs` + `ScopeCoroutine` `Job.parent` walk (`ADR-0016`): fail-fast `InvalidQueryException` ngay lập tức. | `3ce0bc5` |
-| **H6** | Cancel quanh `commit()` | `IN_PROGRESS` | Đang chạy test xác định cancel đúng lúc `commit()` | — |
+| **H6** | Cancel quanh `commit()` | `DONE` | Kiểm chứng xác định qua `SQLiteCommitListener.onCommit` latch: cancel lúc `commit()` đang chạy cho phép `commit()` xong (dữ liệu đã commit), caller nhận `CancellationException`, connection & lane sạch; cancel ngay trước `commit()` rollback sạch. | `c98361e` |
 | **H7** | Tách `ReadOnlySqlGuard` + table-driven & fuzz tests | `DONE` | Tách `ReadOnlySqlGuard.kt` khỏi `Database.kt`; 250 nested-CTE `SELECT` fuzz cases (0 false positive) + 150 CTE DML cases đều pass. | `9470cc4` |
 | **H8** | `BoundTable.updateReturning` / `deleteReturning` + examples | `DONE` | Thêm `updateReturning`/`deleteReturning`, chặn `returning(...)` trên write trả `Int`, bỏ `SELECT` dư trong Ktor/Bukkit/Kord (cùng sửa chữ câu ở `docs/REPORT.md` §4.3). | `f42966e`, `f4d7793`, `014a6b6` |
-| **H9** | Microbenchmark (`query_only` & `asFlow` 100k dòng) | `DONE` (đang cân nhắc áp dụng batching 256) | `PRAGMA query_only`: 1.22x–1.32x end-to-end (<3x, giữ nguyên). `asFlow` trên `SingleThreadDispatcher`: 20.66x chậm hơn `toList()` (`1524.61 ms` vs `73.79 ms`); batch `256` kéo về `70.57 ms` (21.60x nhanh hơn). | *(chờ land `da65902`)* |
-| **H10** | Stress 50x toàn bộ concurrency tests | `PENDING` | Chờ H1–H8 land hoàn chỉnh lên `main` | — |
+| **H9** | Microbenchmark (`query_only` & `asFlow` 100k dòng) | `DONE` | `PRAGMA query_only`: 1.22x–1.32x (<3x, giữ nguyên). `asFlow` trên `SingleThreadDispatcher`: 20.66x chậm hơn `toList()`; đã áp dụng batch `256` (`AS_FLOW_BATCH_SIZE = 256`) kéo về `69.16 ms` (**22.04x nhanh hơn**, `1.06x` vs `toList()`). | `2778ce9`, `328b2a5`, `3e562bd` |
+| **H10** | Stress 50x toàn bộ concurrency tests | `IN_PROGRESS` | Đang chạy lặp 50 lần trên `TransactionTest`, `EconomyTransactionTest`, `DatabaseLanesAndLifecycleTest`, `FlowTest`, `MigrationTest`. | — |
 
 ---
 
 ## 2. Chi tiết thực nghiệm & sửa lỗi theo từng mục
+
+### H1. Interrupt trong write transaction (`DONE` — `cc38a1a`, `ADR-0013`)
+- **Thực nghiệm trên `sqlite-jdbc 3.54.1.0` / SQLite `3.54.1` (`SqliteDriverExperimentsTest`):**
+  - Khi interrupt một câu `INSERT`, `UPDATE`, hoặc `DELETE` đang chạy giữa chừng bên trong `BEGIN IMMEDIATE` bằng `Statement.cancel()` (`SQLITE_INTERRUPT`, code `9`):
+    1. SQLite tự động **rollback toàn bộ transaction** (`SQLiteCommitListener.onRollback()` bắn 1 lần, các dòng đã ghi trước đó trong tx biến mất, khóa `RESERVED` được nhả ngay lập tức cho kết nối ngoài ghi được).
+    2. `sqlite-jdbc` **không cập nhật `conn.autoCommit`**: `conn.autoCommit` vẫn trả về `false` dù SQLite (`sqlite3_get_autocommit`) đã quay về chế độ autocommit (`1`)!
+    3. Mọi câu ghi kế tiếp gửi trên `conn` trong trạng thái lệch này **chạy ở chế độ autocommit và commit thẳng xuống đĩa** (nguy cơ rò ghi / mất tính nguyên tử nghiêm trọng nếu user code `catch` lỗi rồi chạy tiếp!).
+    4. `conn.commit()`, `conn.rollback()`, và `conn.autoCommit = true` đều ném `SQLException` (`code=1`, `cannot commit/rollback - no transaction is active`).
+  - Khi interrupt một câu `SELECT` bên trong `BEGIN IMMEDIATE`: ném `SQLITE_INTERRUPT` (`9`) nhưng SQLite **không** tự rollback (`onRollback = 0`, giữ khóa `RESERVED`, `commit()` sau đó vẫn thành công).
+  - Phát hiện thêm: `Job.invokeOnCompletion` cũ chỉ bắn callback khi coroutine chuyển sang `Completed` (tức sau khi lời gọi JDBC blocking đã tự chạy xong!). Đã thay bằng `withImmediateCancelHook` (`Dispatchers.Unconfined` + `CoroutineStart.UNDISPATCHED` `awaitCancellation()`) để bắn `Statement.cancel()` ngay khi coroutine chuyển sang `Cancelling`.
+- **Sửa lỗi:** `ActiveTransaction.poison(reason)` đánh dấu transaction hỏng ngay khi có cancel, timeout, hoặc `SQLITE_INTERRUPT` (`9`). Mọi thao tác kế tiếp (kể cả khi `block` bắt exception hoặc chạy trong `NonCancellable`) và `commit()` đều ném `TransactionFailureException`, kết thúc bằng rollback / thay thế connection nếu cleanup lỗi.
+- **Kiểm chứng (`TransactionTest`):** 2 tests (`queryTimeout` mid-write + caught error, và `Statement.cancel` mid-write via `org.sqlite.Function` + `NonCancellable`) đều PASS.
+- **ADR:** `docs/adr/0013-transaction-interrupt-poisoning.md`.
+
+### H3. Transaction timeout (`DONE` — `f305071`)
+- **Thay đổi (`DatabaseConfig.kt`, `Exceptions.kt`, `Database.kt`):**
+  - Thêm `transactionTimeout: Duration = 30.seconds` vào `ExecutionConfig` và `ExecutionConfigBuilder` (từ chối giá trị âm; `Duration.ZERO` để tắt).
+  - Thêm `TransactionTimeoutException : TransactionFailureException` (phân biệt rạch ròi với `LockTimeoutException` và `QueryFailureException`).
+  - Áp dụng đồng nhất trong `Database.runTransactionBody` cho `db.transaction`, `db.readTransaction` và `db.migrate` bằng wall-clock timer trên `Dispatchers.Default` (tránh bị virtual clock trong `runTest` cắt ngang sai): khi hết hạn, poison `tx`, cancel `bodyJob`, rollback, trả lane, và ném `TransactionTimeoutException` (vẫn bảo toàn `CancellationException` từ ngoài và `TimeoutCancellationException` từ `withTimeout` của user bên trong block).
+- **Kiểm chứng (`TransactionTest`):** Test block giữ writer lane bằng `delay(5.seconds)` với `transactionTimeout = 100.milliseconds` xác nhận rollback sạch, writer thứ hai chạy thành công ngay sau đó, `readTransaction` và `migrate` cùng tuân thủ timeout, và `Duration.ZERO` tắt timeout.
+- **Tài liệu:** Đã cập nhật `DATABASE_DESIGN.md` mục 10 & 11 kèm cảnh báo không làm I/O ngoài DB bên trong block transaction.
+
+### H4. Cleanup bị nuốt lỗi (`DONE` — `557670a`, `ADR-0014`)
+- **Thay đổi (`ExecutionLanes.kt`, `Database.kt`):**
+  - Gỡ bỏ `runCatching` nuốt lỗi quanh `rollback()`, `autoCommit = true`, `PRAGMA foreign_keys = ON` (`migrate`), `PRAGMA query_only = OFF` (`runOnLane`, `asFlow`), và `rs.close()`/`ps.close()` (`asFlow`).
+  - Dùng `ExecutionLanes.ConnectionSlot` thay cho tham chiếu `Connection` cố định: khi cleanup thất bại hoặc connection bị đóng bất thường khi `Database` đang `OPEN`, `replaceDirtyConnection(slot, cause)` đóng connection bẩn và mở connection mới qua `JdbcAdapter.openSqliteConnection(..., initHook = ...)`. Nếu mở lại thất bại, `Database` chuyển hẳn sang `CLOSED` (fail-closed). Nếu thao tác chính thành công thì ném lỗi cleanup; nếu thao tác chính đã ném lỗi (hoặc `CancellationException`) thì gắn lỗi cleanup qua `addSuppressed`.
+- **Kiểm chứng (`CleanupErrorsH4Test`):** 6/6 tests dựng lỗi xác định (đóng connection ngầm bên trong `transaction`, `readTransaction`, `wal=false` read, `asFlow` trên cả `wal=true`/`wal=false`, `migrate(disableForeignKeys = true)`, và giả lập reopen thất bại để xác minh chuyển `DatabaseState.CLOSED`).
+- **ADR:** `docs/adr/0014-cleanup-error-handling-and-connection-healing.md`.
+
+### H6. Cancel quanh `commit()` (`DONE` — `c98361e`)
+- **Thực nghiệm xác định (`TransactionTest` — 2 tests dùng `SQLiteCommitListener.onCommit` + `CountDownLatch`):**
+  - **Cancel đúng lúc `commit()` đang chạy trong SQLite:** `Connection.commit()` hoàn tất ghi dữ liệu xuống đĩa (`rowCount = 1`), `finally` kiểm tra `committed == true` nên bỏ qua `rollback()`, vẫn khôi phục `autoCommit = true` trong `NonCancellable`, và caller nhận **`CancellationException`** (không bị nuốt). Toàn bộ `activeOperations == 0`, `!isWriterLocked`, `availableReaderPermits == 2`, và các transaction rollback/commit kế tiếp hoạt động bình thường.
+  - **Cancel ngay trước `commit()`:** SQLite rollback (`rowCount = 0`), caller nhận `CancellationException`, lane và connection sạch.
+- **Tài liệu:** Đã cập nhật `DATABASE_DESIGN.md` mục 11 nêu rõ khi cancel quanh `commit()`, caller nhận `CancellationException` nhưng dữ liệu có thể đã được commit.
 
 ### H7. Tách `ReadOnlySqlGuard` (`DONE` — `9470cc4`)
 - **Thay đổi:** Tách token scanner và bộ kiểm tra `PRAGMA` từ `Database.kt` ra `src/main/kotlin/elydabs/runtime/ReadOnlySqlGuard.kt`, giữ nguyên hành vi cũ.
@@ -78,4 +112,7 @@
   - Collector `Dispatchers.Default`: `toList()` `82.69 ms` (`1,209,398 rows/s`) vs `asFlow()` 1-row hop `143.32 ms` (`697,738 rows/s`, **1.73x**); batch `256` `70.93 ms` (`1,409,857 rows/s`).
   - Collector `SingleThreadDispatcher` (mô phỏng main/event-loop thread): `toList()` `73.79 ms` (`1,355,217 rows/s`) vs `asFlow()` 1-row hop `1,524.61 ms` (`65,590 rows/s`, **20.66x chậm hơn — vượt ngưỡng 3x!**).
   - So sánh kích thước batch trên `SingleThreadDispatcher`: `batch=16` `137.60 ms` (`11.08x`), `batch=64` `114.97 ms` (`13.26x`), **`batch=256` `70.57 ms` (`1,417,067 rows/s`, nhanh hơn `21.60x`, ngang `toList()`)**, `batch=1024` `67.41 ms` (`22.62x`).
-  - **Đề xuất:** Batch materialize tối đa `256` dòng mỗi lần nhảy `withContext(disp)` trong `Database.streamRows` (bộ nhớ chặn cứng tối đa 256 snapshot, vẫn giữ backpressure ở `emit` và dừng sớm qua `take(n)` / cancellation).
+  - **Đề xuất & áp dụng (`3e562bd`):** Batch materialize tối đa `256` dòng mỗi lần nhảy `withContext(disp)` trong `Database.streamRows` + `JdbcAdapter.fetchStreamingBatch` (`AS_FLOW_BATCH_SIZE = 256`, dừng ngay khi `batch.size < 256` để bỏ hop EOF thừa). Bộ nhớ chặn cứng tối đa 256 snapshot, vẫn giữ backpressure ở `emit` và dừng sớm qua `take(n)` / cancellation.
+  - **Đo lại sau sửa (`3e562bd`):**
+    - `Dispatchers.Default`: `asFlow()` **`74.59 ms`** (`1,340,583 rows/s`) vs `toList()` `77.52 ms` → **0.96x**.
+    - `SingleThreadDispatcher`: `asFlow()` **`69.16 ms`** (`1,445,977 rows/s`) vs `toList()` `65.49 ms` → **1.06x** (**nhanh hơn 22.04x** so với trước khi sửa!).
