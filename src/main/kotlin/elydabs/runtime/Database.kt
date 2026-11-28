@@ -223,6 +223,7 @@ class Database internal constructor(val config: DatabaseConfig) {
 
     val state: DatabaseState get() = _state.get()
     val dialect: Dialect get() = _dialect
+    val schema: SchemaInspector = SchemaInspector(this)
 
     internal val activeOperations: Int get() = inFlight.get()
     internal val isWriterLocked: Boolean get() = lanes?.isWriterLocked ?: false

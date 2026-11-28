@@ -72,3 +72,8 @@ class MigrationException(
     sqlState: String? = null,
     vendorCode: Int? = null,
 ) : DatabaseException(message, cause, sqlState, vendorCode)
+
+class SchemaMismatchException(
+    message: String,
+    cause: Throwable? = null,
+) : DatabaseException(message, cause)
