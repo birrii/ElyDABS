@@ -65,3 +65,10 @@ class UnsupportedCapabilityException(message: String) : DatabaseException(messag
 class MissingColumnException(message: String) : DatabaseException(message)
 class InvalidQueryException(message: String) : DatabaseException(message)
 class UnsupportedParameterTypeException(message: String) : DatabaseException(message)
+
+class MigrationException(
+    message: String,
+    cause: Throwable? = null,
+    sqlState: String? = null,
+    vendorCode: Int? = null,
+) : DatabaseException(message, cause, sqlState, vendorCode)

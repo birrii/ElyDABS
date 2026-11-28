@@ -11,6 +11,7 @@ import elydabs.query.Dialect
 import elydabs.query.DropTableStatement
 import elydabs.query.InsertBuilder
 import elydabs.query.InvalidQueryException
+import elydabs.query.MigrationException
 import elydabs.query.RawRow
 import elydabs.query.Row
 import elydabs.query.SelectBuilder
@@ -408,6 +409,150 @@ class Database internal constructor(val config: DatabaseConfig) {
                 drained.get()?.complete(Unit)
             }
         }
+    }
+
+    suspend fun migrate(migrations: Migrations): MigrationReport {
+        currentCoroutineContext().ensureActive()
+        val existingCtx = currentCoroutineContext()[TransactionContext]
+        val existingTx = existingCtx?.get(this)
+        if (existingTx != null) {
+            if (!existingTx.isActive) {
+                throw TransactionFailureException("Transaction is no longer active")
+            }
+            throw TransactionFailureException("migrate() cannot be called inside an active transaction")
+        }
+        val activeLanes = requireOpenLanes()
+        inFlight.incrementAndGet()
+        try {
+            if (_state.get() != DatabaseState.OPEN) {
+                throw DatabaseClosedException("Database is ${_state.get()}")
+            }
+            return activeLanes.withWriterConnection { conn ->
+                val initialVersion = activeLanes.runOnWriterLane(conn) { c, _ ->
+                    readUserVersion(c)
+                }
+                if (initialVersion < 0) {
+                    throw MigrationException("Invalid negative PRAGMA user_version: $initialVersion")
+                }
+                if (initialVersion > migrations.latestVersion) {
+                    throw MigrationException(
+                        "Database schema version ($initialVersion) is higher than latest known migration (${migrations.latestVersion}); downgrade is not supported",
+                    )
+                }
+                val pending = migrations.steps.filter { it.version > initialVersion }
+                if (pending.isEmpty()) {
+                    return@withWriterConnection MigrationReport(initialVersion, initialVersion, emptyList())
+                }
+
+                var currentVersion = initialVersion
+                val applied = mutableListOf<Int>()
+                val scope = MigrationScope(this)
+                for (step in pending) {
+                    currentCoroutineContext().ensureActive()
+                    if (step.disableForeignKeys) {
+                        activeLanes.runOnWriterLane(conn) { c, _ ->
+                            c.createStatement().use { it.execute("PRAGMA foreign_keys = OFF") }
+                        }
+                    }
+                    try {
+                        activeLanes.runOnWriterLane(conn) { c, _ ->
+                            try {
+                                c.autoCommit = false
+                            } catch (e: SQLException) {
+                                throw TransactionFailureException(
+                                    "Failed to start migration transaction for v${step.version}: ${e.message}",
+                                    e,
+                                    e.sqlState,
+                                    e.errorCode,
+                                )
+                            }
+                        }
+                        val tx = ActiveTransaction(conn, isReadOnly = false, lanes = activeLanes)
+                        val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
+                        var committed = false
+                        try {
+                            withContext(nextCtx) { step.block(scope) }
+                            currentCoroutineContext().ensureActive()
+                            tx.deactivateAndAwait()
+                            activeLanes.runOnWriterLane(conn) { c, _ ->
+                                if (step.disableForeignKeys) {
+                                    val violations = checkForeignKeys(c)
+                                    if (violations.isNotEmpty()) {
+                                        throw MigrationException(
+                                            "PRAGMA foreign_key_check failed after migration v${step.version}: ${violations.joinToString("; ")}",
+                                        )
+                                    }
+                                }
+                                c.createStatement().use { it.execute("PRAGMA user_version = ${step.version}") }
+                                try {
+                                    c.commit()
+                                    committed = true
+                                } catch (e: SQLException) {
+                                    throw CommitOutcomeUncertainException(
+                                        "Commit failed for migration v${step.version}; outcome may be uncertain: ${e.message}",
+                                        e,
+                                        e.sqlState,
+                                        e.errorCode,
+                                    )
+                                }
+                            }
+                            currentVersion = step.version
+                            applied += step.version
+                        } finally {
+                            withContext(NonCancellable) {
+                                tx.deactivateAndAwait()
+                                activeLanes.runOnWriterLane(conn) { c, _ ->
+                                    if (!committed) {
+                                        runCatching { c.rollback() }
+                                    }
+                                    runCatching { c.autoCommit = true }
+                                }
+                            }
+                        }
+                    } finally {
+                        if (step.disableForeignKeys) {
+                            withContext(NonCancellable) {
+                                activeLanes.runOnWriterLane(conn) { c, _ ->
+                                    runCatching {
+                                        c.createStatement().use { it.execute("PRAGMA foreign_keys = ON") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                MigrationReport(initialVersion, currentVersion, applied)
+            }
+        } finally {
+            if (inFlight.decrementAndGet() == 0 && _state.get() == DatabaseState.CLOSING) {
+                drained.get()?.complete(Unit)
+            }
+        }
+    }
+
+    private fun readUserVersion(connection: Connection): Int {
+        connection.createStatement().use { st ->
+            st.executeQuery("PRAGMA user_version").use { rs ->
+                if (!rs.next()) throw MigrationException("SQLite did not return PRAGMA user_version")
+                return rs.getInt(1)
+            }
+        }
+    }
+
+    private fun checkForeignKeys(connection: Connection): List<String> {
+        val violations = mutableListOf<String>()
+        connection.createStatement().use { st ->
+            st.executeQuery("PRAGMA foreign_key_check").use { rs ->
+                while (rs.next()) {
+                    val table = rs.getString(1)
+                    val rowId = rs.getObject(2)
+                    val parent = rs.getString(3)
+                    val fkId = rs.getInt(4)
+                    violations += "table=$table rowid=$rowId parent=$parent fkid=$fkId"
+                }
+            }
+        }
+        return violations
     }
 
     fun <T : Table> table(table: T): BoundTable<T> {
