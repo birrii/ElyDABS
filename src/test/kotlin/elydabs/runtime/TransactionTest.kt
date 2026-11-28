@@ -24,11 +24,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.io.TempDir
 import org.sqlite.Function
+import org.sqlite.SQLiteCommitListener
+import org.sqlite.SQLiteConnection
 import java.nio.file.Path
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -777,6 +780,133 @@ class TransactionTest {
             db.transaction {
                 delay(30.milliseconds)
                 items.insert { this[Items.id] = 1; this[Items.label] = "no-timeout" }
+            }
+            assertEquals(1L, items.select().count())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `H6 - cancel while commit is executing via SQLiteCommitListener leaves connection and lane clean`(@TempDir tempDir: Path) = runRealTimeTest {
+        val commitEntered = CountDownLatch(1)
+        val releaseCommit = CountDownLatch(1)
+        val armed = AtomicBoolean(false)
+
+        val db = database {
+            sqlite(tempDir.resolve("h6_cancel_commit.db")) {
+                wal = true
+                readers = 2
+            }
+        }
+        db.openInternal { conn ->
+            if (conn is SQLiteConnection) {
+                conn.addCommitListener(object : SQLiteCommitListener {
+                    override fun onCommit() {
+                        if (armed.compareAndSet(true, false)) {
+                            commitEntered.countDown()
+                            assertTrue(releaseCommit.await(5, TimeUnit.SECONDS))
+                        }
+                    }
+
+                    override fun onRollback() {}
+                })
+            }
+        }
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            var callerCaught: Throwable? = null
+            val job = launch {
+                try {
+                    db.transaction {
+                        items.insert { this[Items.id] = 1; this[Items.label] = "committed-during-cancel" }
+                        armed.set(true)
+                    }
+                } catch (t: Throwable) {
+                    callerCaught = t
+                    throw t
+                }
+            }
+
+            assertTrue(commitEntered.await(5, TimeUnit.SECONDS), "Commit hook did not fire")
+            // Cancel the transaction coroutine right while SQLite COMMIT is executing
+            job.cancel()
+            releaseCommit.countDown()
+            job.join()
+
+            val rowCount = items.select().count()
+
+            // SQLite COMMIT completed before coroutine cancellation unwound runOnWriterLane,
+            // so data committed while caller observes CancellationException (never swallowed),
+            // and connection/lane remain completely clean afterwards.
+            assertTrue(callerCaught is CancellationException, "Expected CancellationException, got $callerCaught")
+            assertEquals(1L, rowCount)
+
+            // Verify autoCommit = true was restored and writer/reader lanes are completely clean
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+            assertEquals(2, db.availableReaderPermits)
+            assertFailsWith<IllegalStateException> {
+                db.transaction {
+                    items.insert { this[Items.id] = 2; this[Items.label] = "must-rollback" }
+                    throw IllegalStateException("verify autoCommit=false on next tx")
+                }
+            }
+            assertEquals(1L, items.select().count())
+            db.transaction {
+                items.insert { this[Items.id] = 3; this[Items.label] = "after-h6" }
+            }
+            assertEquals(2L, items.select().count())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `H6 - cancel right before commit rolls back data and leaves connection and lane clean`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("h6_cancel_before_commit.db")) {
+                wal = true
+                readers = 2
+            }
+        }
+        db.open()
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            val readyToReturn = CompletableDeferred<Unit>()
+            val releaseReturn = CompletableDeferred<Unit>()
+            var callerCaught: Throwable? = null
+
+            val job = launch {
+                try {
+                    db.transaction {
+                        items.insert { this[Items.id] = 1; this[Items.label] = "before-commit-cancel" }
+                        readyToReturn.complete(Unit)
+                        releaseReturn.await()
+                    }
+                } catch (t: Throwable) {
+                    callerCaught = t
+                    throw t
+                }
+            }
+
+            readyToReturn.await()
+            job.cancel()
+            releaseReturn.complete(Unit)
+            job.join()
+
+            assertTrue(callerCaught is CancellationException, "Expected CancellationException, got $callerCaught")
+            assertEquals(0L, items.select().count())
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+            assertEquals(2, db.availableReaderPermits)
+
+            db.transaction {
+                items.insert { this[Items.id] = 2; this[Items.label] = "clean-after" }
             }
             assertEquals(1L, items.select().count())
         } finally {
