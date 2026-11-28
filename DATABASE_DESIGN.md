@@ -259,7 +259,7 @@ WHERE ("players"."balance" > ?) AND ("players"."name" = ?)
 
 Bindings: `[1000L, "Steve"]` theo thứ tự placeholder.
 
-**Node MVP:** ColumnRef, Parameter, Literal (chỉ internal trusted constant), Comparison, Logical, NullCheck, InList, Like, Arithmetic (cho `set`). **Statement MVP:** Select, Insert (kèm ignore/upsert), Update, Delete, và DDL create/drop. **Sau MVP:** Function, Alias, Join, aggregation, subquery. Nhu cầu nằm ngoài danh sách này đi qua raw SQL, không mở rộng AST theo phản xạ.
+**Node MVP & Phase 6:** ColumnRef (`Column<T>`), Parameter, Comparison (cả column-to-value lẫn column-to-column cho `ON`), Logical, NullCheck, InList, Like, Arithmetic (cho `set`), `Aggregate` (`count`/`sum`/`min`/`max`/`avg`), `AliasedProjection` (`alias`), `JoinClause` (`INNER`/`LEFT` giới hạn đúng 2 bảng, mở rộng ownership validation cho 2 bảng). **Statement:** Select (kèm `join`, `groupBy`, `orderBy`, `limit`, `offset`), Insert (kèm ignore/upsert/batch), Update, Delete, và DDL create/drop. Nhu cầu phức tạp hơn (multi-table join, subquery, window function, CTE) đi qua raw SQL, không mở rộng AST thêm.
 
 Parenthesize expression để bảo toàn precedence. Query builder mutable chỉ tồn tại trong DSL scope; build trả immutable snapshot.
 
@@ -297,7 +297,7 @@ Hiện chỉ có `SqliteDialect`; interface tồn tại để giữ ranh giới,
 | ByteArray | BLOB |
 | BigDecimal | Codec explicit; không mặc định REAL cho tiền |
 
-SQLite không enforce VARCHAR length như một số engine khác; nếu cần guarantee, thêm CHECK constraint hoặc validate explicit. Instant precision (millisecond) phải được document. Economy dùng Long theo đơn vị nhỏ nhất; kiểm tra overflow. Codec custom gồm bind, read, SQL type mapping, nullable handling. Test round-trip cho từng type, boundary và NULL.
+SQLite không enforce VARCHAR length như một số engine khác; ElyDABS sinh `CHECK (length(col) <= maxLength)` khi khai báo `varchar(maxLength)`. Instant precision (millisecond) được document rõ. Economy dùng Long theo đơn vị nhỏ nhất; kiểm tra overflow. Codec custom công khai thông qua `SqlType<T>` (`sqlTypeName`, `toRaw`, `fromRaw`, `nullable`), factory `mappedSqlType(base, encode, decode)` và `Table.custom(type, name)` (hỗ trợ value class như `AccountId`, `.nullable()`, `.primaryKey()`, `.default(...)`; `SqliteDialect` chỉ cho phép `INTEGER`/`REAL`/`TEXT`/`BLOB`/`NUMERIC`). Test round-trip cho từng type, boundary và NULL.
 
 ## 10. Coroutine runtime và chiến lược connection SQLite
 
@@ -375,7 +375,17 @@ Ghi quan trọng không nên phụ thuộc vào cancellation của request hay e
 
 ## 12. Streaming và pagination
 
-MVP không có streaming. Truy vấn lớn dùng pagination (`limit/offset`, hoặc keyset trong raw SQL). Sau MVP:
+- **Offset pagination:** `SelectBuilder` hỗ trợ `limit(n)` và `offset(n)` (`LIMIT -1 OFFSET n` khi chỉ có `offset`), `Query<R>` cung cấp combinator immutable `limit(n)` / `offset(n)` và `suspend fun page(page: Int, pageSize: Int): Page<R>` (đọc `pageSize + 1` dòng trong 1 truy vấn để tính `hasNext` mà không chạy thêm `COUNT(*)`).
+- **Keyset pagination (khuyến nghị cho bảng lớn):** Sắp xếp theo cặp `(sort_col, tie_breaker_pk)` với công thức:
+  ```sql
+  -- Trang kế tiếp theo thứ tự (score DESC, id ASC):
+  WHERE (score < :lastScore) OR (score = :lastScore AND id > :lastId)
+  ORDER BY score DESC, id ASC
+  LIMIT :pageSize
+  ```
+  Công thức này dùng được cả qua typed DSL (`(Scores.score lt lastScore) or ((Scores.score eq lastScore) and (Scores.id gt lastId))`) lẫn raw SQL (`db.query`), tránh cost `O(offset)` và không bỏ sót/trùng dòng khi có khóa trùng.
+
+**Streaming (`asFlow` — đã cài đặt ở Phase 6):**
 
 ```kotlin
 players.select {
@@ -385,7 +395,7 @@ players.select {
 }
 ```
 
-Cold Flow: mỗi collection chạy query mới. Resource được acquire khi collect và release khi hoàn tất, lỗi hoặc cancellation. Không emit ResultSet-backed row. Backpressure mặc định; không unbounded buffer. Giữ reader connection suốt thời gian collect nên slow collector chiếm một reader permit: document tradeoff. Streaming trong transaction bị cấm cho đến khi contract được kiểm thử. Driver có thể buffer toàn bộ result; không hứa streaming vật lý.
+Cold Flow (hỗ trợ cả `Query<R>` và `RawQuery<R>`): mỗi collection chạy query mới. Giữ một reader connection trong suốt lúc collect (và bật/tắt `PRAGMA query_only` khi `wal = false`), release `ResultSet`/`PreparedStatement`/permit trong `NonCancellable` khi hoàn tất, kết thúc sớm (`take`), lỗi, cancellation hoặc `db.close()`. Emit snapshot immutable (`Row`/`RawRow`), không giữ `ResultSet`. Backpressure mặc định 1-1 không unbounded buffer; slow collector chiếm một reader permit trong lúc chờ consumer. Cấm gọi bên trong `db.transaction` / `db.readTransaction` (ném `TransactionFailureException`). Driver có thể buffer nội bộ; không hứa streaming vật lý.
 
 ## 13. Schema và migration
 
@@ -405,7 +415,7 @@ db.migrate(migrations)
 - Không destructive tự động; migration phá dữ liệu (drop column/table) phải do tác giả viết ra và có backup trước khi chạy.
 - SQLite `ALTER TABLE` bị hạn chế và `PRAGMA foreign_keys = OFF` là no-op bên trong transaction: để rebuild table (tạo bảng mới, copy, drop, rename, tạo lại index) trên bảng có FK tham chiếu tới, khai báo `version(n, disableForeignKeys = true) { ... }`. `db.migrate` sẽ tắt `PRAGMA foreign_keys = OFF` trước `autoCommit = false`, chạy `PRAGMA foreign_key_check` bên trong transaction trước khi cập nhật `user_version` và `COMMIT` (rollback + `MigrationException` nếu có vi phạm), rồi bật lại `PRAGMA foreign_keys = ON` sau `autoCommit = true` trong `NonCancellable` (xem `docs/adr/0012-sqlite-migrations-and-foreign-key-rebuild.md`).
 - Single-process là giả định. Checksum, migration lock và plan preview chỉ xét lại khi có nhu cầu thực tế (nhiều instance chia sẻ một database).
-- **Sau này, tùy chọn:** `db.schema.inspect()` chỉ đọc và báo drift giữa Table đã khai báo với database thực tế. Chỉ báo cáo, không tự sửa.
+- **Drift check chỉ đọc (Phase 6):** `db.schema.inspect()` đọc metadata qua `sqlite_master` và PRAGMA chỉ đọc (`table_info`, `index_list`, `index_info`, `foreign_key_list`) trên reader lane; `db.schema.check(tables)` trả `SchemaCheckReport` liệt kê `MissingTable`, `MissingColumn`, `ExtraColumn`, `TypeMismatch`, `NullabilityMismatch`, `PrimaryKeyMismatch`. Tuyệt đối không tự sửa schema.
 
 ## 14. Error model và observability
 
@@ -523,9 +533,9 @@ Các quyết định này là đề xuất, chưa phải yêu cầu đã đượ
 
 ## 21. Open questions
 
-**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, ADR-0001); Kotlin `2.4.21` + Java `21` baseline với explicit receiver và `CoroutineContext` thay cho experimental context parameters; SQLite connection strategy (WAL, 1 writer, N reader); `BEGIN IMMEDIATE` qua `transaction_mode=IMMEDIATE` (ADR-0007); reader `PRAGMA query_only=ON` (ADR-0008) và per-read `PRAGMA query_only=ON`/`OFF` cho writable connection (ADR-0010); `CoroutineContext` ngầm cho transaction (ADR-0009); raw SQL có trong MVP; nested và stale transaction context bị từ chối bằng `TransactionFailureException`; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP; tiêu thụ qua `mavenLocal` / `includeBuild` và đóng gói Paper Shadow (`com.gradleup.shadow:9.6.1`, relocate `kotlin`/`kotlinx.coroutines`, exclude `sqlite-jdbc` dùng driver bundled của Paper, ADR-0011, đã xác minh compile & unit/integration test trên Java 21 ở `examples/ktor` và `examples/bukkit`).
+**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, ADR-0001); Kotlin `2.4.21` + Java `21` baseline với explicit receiver và `CoroutineContext` thay cho experimental context parameters; SQLite connection strategy (WAL, 1 writer, N reader); `BEGIN IMMEDIATE` qua `transaction_mode=IMMEDIATE` (ADR-0007); reader `PRAGMA query_only=ON` (ADR-0008) và per-read `PRAGMA query_only=ON`/`OFF` cho writable connection (ADR-0010); `CoroutineContext` ngầm cho transaction (ADR-0009); raw SQL có trong MVP; nested và stale transaction context bị từ chối bằng `TransactionFailureException`; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version` kèm `disableForeignKeys` + `PRAGMA foreign_key_check` cho rebuild-table (ADR-0012); tiêu thụ qua `mavenLocal` / `includeBuild` và đóng gói Paper Shadow (`com.gradleup.shadow:9.6.1`, relocate `kotlin`/`kotlinx.coroutines`, exclude `sqlite-jdbc` dùng driver bundled của Paper, ADR-0011); custom `SqlType<T>` + `mappedSqlType` công khai; pagination (`limit`/`offset`/`page`/keyset); aggregation (`count`/`sum`/`min`/`max`/`avg` + `groupBy`); 2-table `INNER`/`LEFT` join; cold `asFlow()` (cấm trong tx); read-only `db.schema.inspect()` / `check(tables)`.
 
-**Còn mở:** số reader mặc định (`readers = 3`) và `synchronous` pragma (cần đo); smoke test thực tế plugin trên server Paper thật; supported type precision (custom `SqlType` ở Phase 6); kiểm chứng `examples/kord` (Phase 4 P2); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
+**Còn mở:** số reader mặc định (`readers = 3`) và `synchronous` pragma (cần đo); smoke test thực tế plugin trên server Paper thật; kiểm chứng `examples/kord` (Phase 4 P2); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
 
 ## 22. Definition of success
 
