@@ -1,0 +1,52 @@
+name: Stress Test
+
+on:
+  schedule:
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Number of stress rounds'
+        required: false
+        default: '50'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  stress:
+    name: Concurrency Stress Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Run stressTest
+        env:
+          STRESS_ROUNDS: ${{ inputs.rounds || '50' }}
+        run: ./gradlew stressTest -PstressRounds="${STRESS_ROUNDS}" --console=plain
+
+      - name: Upload stress test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: stress-test-reports
+          path: |
+            build/reports/tests
+            build/test-results
+          if-no-files-found: ignore
