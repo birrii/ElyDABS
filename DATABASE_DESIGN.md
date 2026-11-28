@@ -399,11 +399,11 @@ val migrations = migrations {
 db.migrate(migrations)
 ```
 
-- Version lưu bằng `PRAGMA user_version`. Migration là danh sách có thứ tự, forward-only, viết tay (SQL hoặc Kotlin block).
-- Mỗi migration chạy trong một write transaction; lỗi thì rollback và dừng. DDL của SQLite có thể nằm trong transaction, nhưng báo rõ nếu một bước không rollback được.
-- `migrate` gọi tường minh khi startup, không tự chạy khi tạo Table object. Version trong database cao hơn code biết là lỗi, không tự hạ.
+- Version lưu bằng `PRAGMA user_version`. Migration là danh sách có thứ tự, liên tục bắt đầu từ `1`, forward-only, viết tay (SQL hoặc khối Kotlin qua `MigrationScope`).
+- `db.migrate(migrations)` giữ writer lane xuyên suốt các bước pending để writer đồng thời xếp hàng gọn sau migration; mỗi bước chạy trong một write transaction (`BEGIN IMMEDIATE`), cập nhật `PRAGMA user_version = <n>` trong cùng transaction; lỗi thì rollback (kể cả `user_version`) và dừng.
+- `migrate` chỉ chạy khi gọi tường minh, không tự chạy trong `open()` hay khi tạo `Table`, và bị từ chối bằng `TransactionFailureException` nếu gọi bên trong transaction. Version trong database cao hơn code biết là lỗi (`MigrationException`), không tự hạ.
 - Không destructive tự động; migration phá dữ liệu (drop column/table) phải do tác giả viết ra và có backup trước khi chạy.
-- SQLite ALTER TABLE bị hạn chế: một số thay đổi cần rebuild table (tạo bảng mới, copy, drop, rename). Viết trong migration thủ công, có integration test cho dữ liệu, index, foreign key.
+- SQLite `ALTER TABLE` bị hạn chế và `PRAGMA foreign_keys = OFF` là no-op bên trong transaction: để rebuild table (tạo bảng mới, copy, drop, rename, tạo lại index) trên bảng có FK tham chiếu tới, khai báo `version(n, disableForeignKeys = true) { ... }`. `db.migrate` sẽ tắt `PRAGMA foreign_keys = OFF` trước `autoCommit = false`, chạy `PRAGMA foreign_key_check` bên trong transaction trước khi cập nhật `user_version` và `COMMIT` (rollback + `MigrationException` nếu có vi phạm), rồi bật lại `PRAGMA foreign_keys = ON` sau `autoCommit = true` trong `NonCancellable` (xem `docs/adr/0012-sqlite-migrations-and-foreign-key-rebuild.md`).
 - Single-process là giả định. Checksum, migration lock và plan preview chỉ xét lại khi có nhu cầu thực tế (nhiều instance chia sẻ một database).
 - **Sau này, tùy chọn:** `db.schema.inspect()` chỉ đọc và báo drift giữa Table đã khai báo với database thực tế. Chỉ báo cáo, không tự sửa.
 
