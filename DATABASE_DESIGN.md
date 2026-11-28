@@ -452,10 +452,10 @@ kotlin-database/
 
 Bắt đầu single Gradle module với package boundaries; tách module chỉ khi code đủ lớn. Không cần publish Maven Central; dùng composite build hoặc `mavenLocal`, pin version để reproducible. Dependency direction: schema/query <- runtime <- jdbc; sqlite phụ thuộc schema/query. Kotlin stdlib + kotlinx.coroutines là nền tảng, SQLite JDBC driver ở runtime. Không pin version trong design document khi chưa kiểm tra môi trường build.
 
-**Cần xác minh khi tích hợp Bukkit** (không giả định):
+**Đã xác minh khi tích hợp Bukkit/Paper (`docs/adr/0011-paper-packaging-shadow-and-sqlite-driver.md`):**
 
-- Thư viện không nằm trên Maven Central nên không nạp được qua cơ chế `libraries` của plugin loader; phải shade, và nên relocate kotlin/kotlinx.coroutines để tránh conflict giữa các plugin.
-- Không relocate package của sqlite-jdbc vì native library gắn với tên class (JNI). Kiểm tra xem server đã bundle sqlite driver chưa, rồi quyết định shade hay dùng driver có sẵn.
+- Thư viện không nằm trên Maven Central nên không nạp được qua cơ chế `libraries` của plugin loader; đóng gói bằng `com.gradleup.shadow:9.6.1`, shade `ElyDABS` + relocate `kotlin` và `kotlinx.coroutines` kèm `mergeServiceFiles()` (không đặt `DuplicatesStrategy.EXCLUDE` chặn `ServiceFileTransformer`).
+- Không relocate package `org.sqlite` vì native library gắn với tên class (JNI). Tài liệu chính thức PaperMC xác nhận Paper bundle sẵn `org.xerial:sqlite-jdbc` trên parent classloader, nên `shadowJar` exclude `org.xerial:sqlite-jdbc` và `onEnable()` gọi `Class.forName("org.sqlite.JDBC")` trước `db.open()` (vẫn giữ `sqlite-jdbc` trong `testImplementation` cho domain unit test). Baseline Java 21 dùng `io.papermc.paper:paper-api:1.21.11-R0.1-SNAPSHOT` (Paper `26.1+` yêu cầu Java 25). **Chưa smoke test trên server Paper thật.**
 
 ## 17. Testing strategy
 
@@ -523,9 +523,9 @@ Các quyết định này là đề xuất, chưa phải yêu cầu đã đượ
 
 ## 21. Open questions
 
-**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, ADR-0001); Kotlin `2.4.21` + Java `21` baseline với explicit receiver và `CoroutineContext` thay cho experimental context parameters; SQLite connection strategy (WAL, 1 writer, N reader); `BEGIN IMMEDIATE` qua `transaction_mode=IMMEDIATE` (ADR-0007); reader `PRAGMA query_only=ON` (ADR-0008) và per-read `PRAGMA query_only=ON`/`OFF` cho writable connection (ADR-0010); `CoroutineContext` ngầm cho transaction (ADR-0009); raw SQL có trong MVP; nested và stale transaction context bị từ chối bằng `TransactionFailureException`; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP.
+**Đã chốt ở v0.2 (đề xuất, xem ADR):** tên project là **ElyDABS** (root package `elydabs`, ADR-0001); Kotlin `2.4.21` + Java `21` baseline với explicit receiver và `CoroutineContext` thay cho experimental context parameters; SQLite connection strategy (WAL, 1 writer, N reader); `BEGIN IMMEDIATE` qua `transaction_mode=IMMEDIATE` (ADR-0007); reader `PRAGMA query_only=ON` (ADR-0008) và per-read `PRAGMA query_only=ON`/`OFF` cho writable connection (ADR-0010); `CoroutineContext` ngầm cho transaction (ADR-0009); raw SQL có trong MVP; nested và stale transaction context bị từ chối bằng `TransactionFailureException`; tên cột suy ra = tên property nguyên văn; mapper pure chạy trong execution pipeline; migration = `user_version`; streaming ngoài MVP; tiêu thụ qua `mavenLocal` / `includeBuild` và đóng gói Paper Shadow (`com.gradleup.shadow:9.6.1`, relocate `kotlin`/`kotlinx.coroutines`, exclude `sqlite-jdbc` dùng driver bundled của Paper, ADR-0011, đã xác minh compile & unit/integration test trên Java 21 ở `examples/ktor` và `examples/bukkit`).
 
-**Còn mở:** số reader mặc định (`readers = 3`) và `synchronous` pragma (cần đo); shading/relocation chi tiết cho Bukkit; supported type precision (custom `SqlType` ở Phase 6); kiểm chứng Java 21 baseline trong các example consumer (Ktor/Bukkit/Kord); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
+**Còn mở:** số reader mặc định (`readers = 3`) và `synchronous` pragma (cần đo); smoke test thực tế plugin trên server Paper thật; supported type precision (custom `SqlType` ở Phase 6); kiểm chứng `examples/kord` (Phase 4 P2); thời điểm tách module. Chốt bằng prototype và nhu cầu thực tế, không bằng feature checklist.
 
 ## 22. Definition of success
 
