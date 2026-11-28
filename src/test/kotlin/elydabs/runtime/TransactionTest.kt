@@ -6,18 +6,22 @@ import elydabs.query.DatabaseClosedException
 import elydabs.query.LockTimeoutException
 import elydabs.query.QueryFailureException
 import elydabs.query.TransactionFailureException
+import elydabs.query.TransactionTimeoutException
 import elydabs.query.eq
 import elydabs.query.requireAffectedRows
 import elydabs.schema.Table
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.io.TempDir
 import org.sqlite.Function
 import java.nio.file.Path
@@ -32,6 +36,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -656,6 +661,124 @@ class TransactionTest {
             assertEquals(1L, items.select().count())
             assertEquals(0, db.activeOperations)
             assertFalse(db.isWriterLocked)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `H3 - transactionTimeout cancels suspended writer transaction, rolls back, throws TransactionTimeoutException, and lets next writer run`(@TempDir tempDir: Path) = runRealTimeTest {
+        assertFailsWith<IllegalArgumentException> {
+            ExecutionConfig(transactionTimeout = (-1).milliseconds)
+        }
+        assertEquals(30.seconds, ExecutionConfig().transactionTimeout)
+
+        val db = database {
+            sqlite(tempDir.resolve("h3_tx_timeout.db")) {
+                wal = true
+                readers = 1
+            }
+            execution {
+                transactionTimeout = 100.milliseconds
+                writeAcquireTimeout = 3.seconds
+            }
+        }
+        db.open()
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            val tx1Entered = CompletableDeferred<Unit>()
+            val writer2Deferred = async {
+                tx1Entered.await()
+                db.transaction {
+                    items.insert { this[Items.id] = 2; this[Items.label] = "second-writer" }
+                }
+            }
+
+            var caughtInsideNonCancellable = false
+            val timeoutEx = assertFailsWith<TransactionTimeoutException> {
+                db.transaction {
+                    items.insert { this[Items.id] = 1; this[Items.label] = "must-rollback" }
+                    tx1Entered.complete(Unit)
+                    try {
+                        delay(5.seconds)
+                    } finally {
+                        withContext(NonCancellable) {
+                            try {
+                                items.insert { this[Items.id] = 99; this[Items.label] = "must-not-leak" }
+                            } catch (e: TransactionFailureException) {
+                                caughtInsideNonCancellable = true
+                            }
+                        }
+                    }
+                }
+            }
+            assertTrue((timeoutEx as Throwable) is TransactionFailureException)
+            assertFalse((timeoutEx as Throwable) is LockTimeoutException)
+            assertTrue(caughtInsideNonCancellable, "Timed-out transaction must poison ActiveTransaction")
+
+            // Second writer waiting on writer lane proceeds immediately after rollback and release
+            writer2Deferred.await()
+            assertEquals(1L, items.select().count())
+            assertEquals("second-writer", items.select { where { Items.id eq 2 } }.singleOrNull()?.get(Items.label))
+
+            // readTransaction also enforces transactionTimeout and releases reader permit
+            assertFailsWith<TransactionTimeoutException> {
+                db.readTransaction {
+                    items.select().toList()
+                    delay(5.seconds)
+                }
+            }
+            assertEquals(1, db.availableReaderPermits)
+            assertEquals("second-writer", db.readTransaction {
+                items.select { where { Items.id eq 2 } }.singleOrNull()?.get(Items.label)
+            })
+
+            // migrate also enforces transactionTimeout and rolls back user_version
+            val plan = migrations {
+                version(1) {
+                    db.execute("""CREATE TABLE "mig_test" ("id" INTEGER PRIMARY KEY)""")
+                    delay(5.seconds)
+                }
+            }
+            assertFailsWith<TransactionTimeoutException> {
+                db.migrate(plan)
+            }
+            assertEquals(0, db.query("PRAGMA user_version").map { it.int("user_version") }.singleOrNull())
+
+            // Inner user withTimeout inside transaction is NOT misclassified as TransactionTimeoutException
+            assertFailsWith<TimeoutCancellationException> {
+                db.transaction {
+                    withTimeout(20.milliseconds) {
+                        delay(5.seconds)
+                    }
+                }
+            }
+
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+            assertEquals(1, db.availableReaderPermits)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `H3 - Duration ZERO disables transactionTimeout`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("h3_tx_timeout_zero.db"))
+            execution { transactionTimeout = Duration.ZERO }
+        }
+        db.open()
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+            db.transaction {
+                delay(30.milliseconds)
+                items.insert { this[Items.id] = 1; this[Items.label] = "no-timeout" }
+            }
+            assertEquals(1L, items.select().count())
         } finally {
             db.close()
         }

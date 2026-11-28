@@ -44,6 +44,13 @@ open class TransactionFailureException(
     vendorCode: Int? = null,
 ) : DatabaseException(message, cause, sqlState, vendorCode)
 
+class TransactionTimeoutException(
+    message: String,
+    cause: Throwable? = null,
+    sqlState: String? = null,
+    vendorCode: Int? = null,
+) : TransactionFailureException(message, cause, sqlState, vendorCode)
+
 class CommitOutcomeUncertainException(
     message: String,
     cause: Throwable? = null,

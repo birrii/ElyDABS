@@ -20,6 +20,7 @@ import elydabs.query.Row
 import elydabs.query.SelectBuilder
 import elydabs.query.SelectStatement
 import elydabs.query.TransactionFailureException
+import elydabs.query.TransactionTimeoutException
 import elydabs.query.TruncateTableStatement
 import elydabs.query.UnsupportedCapabilityException
 import elydabs.query.UpdateBuilder
@@ -41,21 +42,25 @@ import elydabs.schema.Table
 import elydabs.sqlite.SqliteDialect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.sql.Connection
 import java.sql.SQLException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -394,9 +399,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                 var committed = false
                 try {
                     val result = withContext(nextCtx) {
-                        withImmediateCancelHook(onCancel = { tx.poison("Transaction aborted after cancellation; rollback required") }) {
-                            block()
-                        }
+                        runTransactionBody(tx) { block() }
                     }
                     currentCoroutineContext().ensureActive()
                     tx.deactivateAndAwait()
@@ -469,9 +472,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                 val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
                 try {
                     val result = withContext(nextCtx) {
-                        withImmediateCancelHook(onCancel = { tx.poison("Transaction aborted after cancellation; rollback required") }) {
-                            block()
-                        }
+                        runTransactionBody(tx) { block() }
                     }
                     currentCoroutineContext().ensureActive()
                     tx.deactivateAndAwait()
@@ -556,9 +557,7 @@ class Database internal constructor(val config: DatabaseConfig) {
                         var committed = false
                         try {
                             withContext(nextCtx) {
-                                withImmediateCancelHook(onCancel = { tx.poison("Transaction aborted after cancellation; rollback required") }) {
-                                    step.block(scope)
-                                }
+                                runTransactionBody(tx) { step.block(scope) }
                             }
                             currentCoroutineContext().ensureActive()
                             tx.deactivateAndAwait()
@@ -868,6 +867,44 @@ class Database internal constructor(val config: DatabaseConfig) {
                 )
             }
             job = job.parent
+        }
+    }
+
+    private suspend inline fun <R> runTransactionBody(
+        tx: ActiveTransaction,
+        crossinline block: suspend () -> R,
+    ): R {
+        val timeout = config.execution.transactionTimeout
+        val cancelReason = "Transaction aborted after cancellation; rollback required"
+        if (!timeout.isPositive()) {
+            return withImmediateCancelHook(onCancel = { tx.poison(cancelReason) }) {
+                block()
+            }
+        }
+        val timedOut = AtomicBoolean(false)
+        return try {
+            coroutineScope {
+                val bodyJob = coroutineContext.job
+                val timeoutJob = launch(Dispatchers.Default) {
+                    delay(timeout)
+                    timedOut.set(true)
+                    tx.poison("Transaction timed out after $timeout; rollback required")
+                    bodyJob.cancel(CancellationException("Transaction timed out after $timeout"))
+                }
+                try {
+                    withImmediateCancelHook(onCancel = { tx.poison(cancelReason) }) {
+                        block()
+                    }
+                } finally {
+                    timeoutJob.cancel()
+                }
+            }
+        } catch (e: CancellationException) {
+            if (timedOut.get()) {
+                currentCoroutineContext().ensureActive()
+                throw TransactionTimeoutException("Transaction timed out after $timeout", e)
+            }
+            throw e
         }
     }
 

@@ -25,6 +25,7 @@ data class ExecutionConfig(
     val writeAcquireTimeout: Duration = 10.seconds,
     val readAcquireTimeout: Duration = 10.seconds,
     val queryTimeout: Duration = 10.seconds,
+    val transactionTimeout: Duration = 30.seconds,
     val closeTimeout: Duration = 5.seconds,
     val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
@@ -32,6 +33,7 @@ data class ExecutionConfig(
         require(writeAcquireTimeout.isPositive()) { "writeAcquireTimeout must be positive: $writeAcquireTimeout" }
         require(readAcquireTimeout.isPositive()) { "readAcquireTimeout must be positive: $readAcquireTimeout" }
         require(!queryTimeout.isNegative()) { "queryTimeout must be non-negative: $queryTimeout" }
+        require(!transactionTimeout.isNegative()) { "transactionTimeout must be non-negative: $transactionTimeout" }
         require(!closeTimeout.isNegative()) { "closeTimeout must be non-negative: $closeTimeout" }
     }
 }
@@ -55,11 +57,12 @@ class ExecutionConfigBuilder internal constructor() {
     var writeAcquireTimeout: Duration = 10.seconds
     var readAcquireTimeout: Duration = 10.seconds
     var queryTimeout: Duration = 10.seconds
+    var transactionTimeout: Duration = 30.seconds
     var closeTimeout: Duration = 5.seconds
     var dispatcher: CoroutineDispatcher = Dispatchers.IO
 
     internal fun build(): ExecutionConfig =
-        ExecutionConfig(writeAcquireTimeout, readAcquireTimeout, queryTimeout, closeTimeout, dispatcher)
+        ExecutionConfig(writeAcquireTimeout, readAcquireTimeout, queryTimeout, transactionTimeout, closeTimeout, dispatcher)
 }
 
 @ElyDabsDsl
