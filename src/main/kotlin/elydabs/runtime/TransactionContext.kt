@@ -1,7 +1,9 @@
 package elydabs.runtime
 
 import elydabs.jdbc.StatementCancelSlot
+import elydabs.query.DatabaseException
 import elydabs.query.TransactionFailureException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import java.sql.Connection
 import java.util.concurrent.atomic.AtomicReference
@@ -17,9 +19,20 @@ internal class ActiveTransaction(
 
     private val state = AtomicReference(State.IDLE)
     private val drained = CompletableDeferred<Unit>()
+    private val poisonedReason = AtomicReference<String?>(null)
 
     val isActive: Boolean
         get() = state.get().let { it == State.IDLE || it == State.IN_USE }
+
+    val poisonReason: String?
+        get() = poisonedReason.get()
+
+    val isPoisoned: Boolean
+        get() = poisonedReason.get() != null
+
+    fun poison(reason: String) {
+        poisonedReason.compareAndSet(null, reason)
+    }
 
     suspend fun deactivateAndAwait() {
         while (true) {
@@ -52,6 +65,7 @@ internal class ActiveTransaction(
         if (!isActive) {
             throw TransactionFailureException("Transaction is no longer active")
         }
+        poisonedReason.get()?.let { throw TransactionFailureException(it) }
         if (isWrite && isReadOnly) {
             throw TransactionFailureException("Write operation is not allowed inside readTransaction")
         }
@@ -61,18 +75,40 @@ internal class ActiveTransaction(
             }
             throw TransactionFailureException("Concurrent operations on the same transaction connection are not allowed")
         }
+        var slotRef: StatementCancelSlot? = null
         try {
             val guardedBlock: (Connection, StatementCancelSlot) -> R = { conn, slot ->
+                slotRef = slot
                 if (state.get() != State.IN_USE) {
                     throw TransactionFailureException("Transaction is no longer active")
                 }
+                poisonedReason.get()?.let { throw TransactionFailureException(it) }
                 block(conn, slot)
             }
-            return if (isReadOnly) {
-                lanes.runOnReaderLane(connection, enforceReadOnly = !lanes.hasDedicatedReaders, block = guardedBlock)
-            } else {
-                lanes.runOnWriterLane(connection, enforceReadOnly = !isWrite, block = guardedBlock)
+            val result = try {
+                if (isReadOnly) {
+                    lanes.runOnReaderLane(connection, enforceReadOnly = !lanes.hasDedicatedReaders, block = guardedBlock)
+                } else {
+                    lanes.runOnWriterLane(connection, enforceReadOnly = !isWrite, block = guardedBlock)
+                }
+            } catch (t: Throwable) {
+                when {
+                    slotRef?.isCancelled == true || t is CancellationException ->
+                        poison("Transaction aborted after cancellation; rollback required")
+                    slotRef?.isTimedOut == true ->
+                        poison("Transaction aborted after statement timeout; rollback required")
+                    t is DatabaseException && ((t.vendorCode ?: 0) and 0xFF) == 9 ->
+                        poison("Transaction aborted after SQLite interrupt (SQLITE_INTERRUPT); rollback required")
+                }
+                throw t
             }
+            when {
+                slotRef?.isCancelled == true ->
+                    poison("Transaction aborted after cancellation; rollback required")
+                slotRef?.isTimedOut == true ->
+                    poison("Transaction aborted after statement timeout; rollback required")
+            }
+            return result
         } finally {
             while (true) {
                 when (state.get()) {

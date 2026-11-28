@@ -393,9 +393,14 @@ class Database internal constructor(val config: DatabaseConfig) {
                 val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
                 var committed = false
                 try {
-                    val result = withContext(nextCtx) { block() }
+                    val result = withContext(nextCtx) {
+                        withImmediateCancelHook(onCancel = { tx.poison("Transaction aborted after cancellation; rollback required") }) {
+                            block()
+                        }
+                    }
                     currentCoroutineContext().ensureActive()
                     tx.deactivateAndAwait()
+                    tx.poisonReason?.let { throw TransactionFailureException(it) }
                     activeLanes.runOnWriterLane(conn) { c, _ ->
                         try {
                             c.commit()
@@ -463,7 +468,15 @@ class Database internal constructor(val config: DatabaseConfig) {
                 val tx = ActiveTransaction(conn, isReadOnly = true, lanes = activeLanes)
                 val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
                 try {
-                    withContext(nextCtx) { block() }
+                    val result = withContext(nextCtx) {
+                        withImmediateCancelHook(onCancel = { tx.poison("Transaction aborted after cancellation; rollback required") }) {
+                            block()
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    tx.deactivateAndAwait()
+                    tx.poisonReason?.let { throw TransactionFailureException(it) }
+                    result
                 } finally {
                     withContext(NonCancellable) {
                         tx.deactivateAndAwait()
@@ -542,9 +555,14 @@ class Database internal constructor(val config: DatabaseConfig) {
                         val nextCtx = existingCtx?.with(this, tx) ?: TransactionContext(mapOf(this to tx))
                         var committed = false
                         try {
-                            withContext(nextCtx) { step.block(scope) }
+                            withContext(nextCtx) {
+                                withImmediateCancelHook(onCancel = { tx.poison("Transaction aborted after cancellation; rollback required") }) {
+                                    step.block(scope)
+                                }
+                            }
                             currentCoroutineContext().ensureActive()
                             tx.deactivateAndAwait()
+                            tx.poisonReason?.let { throw TransactionFailureException(it) }
                             activeLanes.runOnWriterLane(conn) { c, _ ->
                                 if (step.disableForeignKeys) {
                                     val violations = checkForeignKeys(c)

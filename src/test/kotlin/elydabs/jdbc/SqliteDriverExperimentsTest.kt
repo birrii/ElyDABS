@@ -1,6 +1,9 @@
 package elydabs.jdbc
 
 import org.junit.jupiter.api.io.TempDir
+import org.sqlite.Function
+import org.sqlite.SQLiteCommitListener
+import org.sqlite.SQLiteConnection
 import java.nio.file.Path
 import java.sql.DriverManager
 import java.sql.SQLException
@@ -8,6 +11,7 @@ import java.sql.Statement
 import java.util.Properties
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -399,6 +403,242 @@ class SqliteDriverExperimentsTest {
             // PreparedStatement multi-statement executes only first statement
             assertOutcome(m, "PRAGMA query_only (after multi)", "ALLOWED(row=1)")
             assertOutcome("wal=$wal,writable", "INSERT 90; INSERT 91", "ALLOWED(updateCount=1) -> ALLOWED(row=1)")
+        }
+    }
+
+    @Test
+    fun `experiment H1 - Statement cancel mid-INSERT UPDATE DELETE inside BEGIN IMMEDIATE transaction`(@TempDir tempDir: Path) {
+        val dbFile = tempDir.resolve("h1_interrupt_write_tx.db").toAbsolutePath()
+        val url = "jdbc:sqlite:$dbFile"
+        val props = Properties().apply {
+            setProperty("transaction_mode", "IMMEDIATE")
+            setProperty("busy_timeout", "50")
+        }
+
+        for (op in listOf("INSERT", "UPDATE", "DELETE")) {
+            DriverManager.getConnection(url, props).use { setup ->
+                setup.createStatement().use { st ->
+                    st.execute("PRAGMA journal_mode = WAL")
+                    st.execute("DROP TABLE IF EXISTS t")
+                    st.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+                    st.executeUpdate("INSERT INTO t VALUES (10, 'seed')")
+                }
+            }
+
+            DriverManager.getConnection(url, props).use { conn ->
+                val entered = CountDownLatch(1)
+                val commits = AtomicInteger(0)
+                val rollbacks = AtomicInteger(0)
+                Function.create(conn, "SIGNAL_WRITE_ENTERED", object : Function() {
+                    override fun xFunc() {
+                        entered.countDown()
+                        result(1)
+                    }
+                })
+                (conn as SQLiteConnection).addCommitListener(object : SQLiteCommitListener {
+                    override fun onCommit() {
+                        commits.incrementAndGet()
+                    }
+
+                    override fun onRollback() {
+                        rollbacks.incrementAndGet()
+                    }
+                })
+
+                conn.autoCommit = false
+                conn.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (1, 'before')") }
+
+                val stmtRef = AtomicReference<Statement?>(null)
+                val workerErr = AtomicReference<Throwable?>(null)
+                val sql = when (op) {
+                    "INSERT" ->
+                        "WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_WRITE_ENTERED() UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) " +
+                            "INSERT INTO t SELECT 2, CAST(COUNT(*) AS TEXT) FROM cnt"
+                    "UPDATE" ->
+                        "UPDATE t SET v = (WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_WRITE_ENTERED() UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) SELECT CAST(COUNT(*) AS TEXT) FROM cnt) WHERE id = 10"
+                    else ->
+                        "DELETE FROM t WHERE id = 10 AND (WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_WRITE_ENTERED() UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) SELECT COUNT(*) FROM cnt) > 0"
+                }
+
+                val worker = Thread {
+                    try {
+                        conn.prepareStatement(sql).use { ps ->
+                            stmtRef.set(ps)
+                            ps.executeUpdate()
+                        }
+                    } catch (t: Throwable) {
+                        workerErr.set(t)
+                    }
+                }
+                worker.start()
+                assertTrue(entered.await(5, TimeUnit.SECONDS), "$op did not enter SQLite")
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (worker.isAlive && System.nanoTime() < deadline) {
+                    runCatching { stmtRef.get()?.cancel() }
+                    worker.join(20)
+                }
+                assertTrue(!worker.isAlive, "$op worker did not stop after cancel()")
+
+                val err = workerErr.get() as? SQLException
+                val autoCommitAfterInterrupt = conn.autoCommit
+                val rollbacksAfterInterrupt = rollbacks.get()
+
+                // Check whether a second connection can immediately write (i.e., RESERVED lock dropped)
+                val extCanWrite: String = DriverManager.getConnection(url, Properties().apply {
+                    setProperty("busy_timeout", "0")
+                }).use { ext ->
+                    try {
+                        ext.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (99, 'ext')") }
+                        "YES (lock released)"
+                    } catch (e: SQLException) {
+                        "NO (${e.errorCode and 0xFF}: ${e.message})"
+                    }
+                }
+
+                // Check subsequent write on conn while conn.autoCommit is whatever it is
+                val subsequentWriteResult: String = try {
+                    val rows = conn.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (2, 'after')") }
+                    "OK (rows=$rows)"
+                } catch (e: SQLException) {
+                    "ERR (${e.errorCode and 0xFF}: ${e.message})"
+                }
+
+                // Check what another reader/connection sees right now (did row 2 autocommit?!)
+                val extSeesRows: List<String> = DriverManager.getConnection(url, props).use { ext ->
+                    ext.createStatement().use { st ->
+                        st.executeQuery("SELECT id, v FROM t ORDER BY id").use { rs ->
+                            buildList {
+                                while (rs.next()) add("${rs.getInt(1)}:${rs.getString(2)}")
+                            }
+                        }
+                    }
+                }
+
+                val commitResult: String = try {
+                    conn.commit()
+                    "OK (autoCommit=${conn.autoCommit})"
+                } catch (e: SQLException) {
+                    "ERR (${e.errorCode and 0xFF}: ${e.message})"
+                }
+
+                val rollbackResult: String = try {
+                    conn.rollback()
+                    "OK (autoCommit=${conn.autoCommit})"
+                } catch (e: SQLException) {
+                    "ERR (${e.errorCode and 0xFF}: ${e.message})"
+                }
+
+                val restoreAutoCommitResult: String = try {
+                    conn.autoCommit = true
+                    "OK (autoCommit=${conn.autoCommit})"
+                } catch (e: SQLException) {
+                    "ERR (${e.errorCode and 0xFF}: ${e.message}, autoCommitAfter=${conn.autoCommit})"
+                }
+
+                // Verify if a fresh transaction on conn works after restoreAutoCommitResult
+                val nextTxWorks: String = try {
+                    conn.autoCommit = false
+                    conn.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (3, 'next_tx')") }
+                    conn.commit()
+                    conn.autoCommit = true
+                    "OK"
+                } catch (e: SQLException) {
+                    "ERR (${e.errorCode and 0xFF}: ${e.message})"
+                }
+
+                println(
+                    """
+                    [H1 EMPIRICAL $op]
+                      interruptErr: code=${err?.errorCode} (base=${err?.errorCode?.and(0xFF)}), msg=${err?.message}
+                      conn.autoCommit after interrupt: $autoCommitAfterInterrupt
+                      onRollback callbacks after interrupt: $rollbacksAfterInterrupt
+                      external connection can write after interrupt: $extCanWrite
+                      subsequent write on conn: $subsequentWriteResult
+                      external connection sees rows: $extSeesRows
+                      conn.commit(): $commitResult
+                      conn.rollback(): $rollbackResult
+                      conn.autoCommit = true: $restoreAutoCommitResult
+                      next tx on conn: $nextTxWorks
+                    """.trimIndent()
+                )
+                assertNotNull(err)
+                assertEquals(9, err.errorCode and 0xFF)
+            }
+        }
+    }
+
+    @Test
+    fun `experiment H1b - Statement cancel mid-SELECT inside BEGIN IMMEDIATE transaction`(@TempDir tempDir: Path) {
+        val dbFile = tempDir.resolve("h1_interrupt_read_in_tx.db").toAbsolutePath()
+        val url = "jdbc:sqlite:$dbFile"
+        val props = Properties().apply {
+            setProperty("transaction_mode", "IMMEDIATE")
+            setProperty("busy_timeout", "50")
+        }
+        DriverManager.getConnection(url, props).use { setup ->
+            setup.createStatement().use { st ->
+                st.execute("PRAGMA journal_mode = WAL")
+                st.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+            }
+        }
+        DriverManager.getConnection(url, props).use { conn ->
+            val entered = CountDownLatch(1)
+            val rollbacks = AtomicInteger(0)
+            Function.create(conn, "SIGNAL_READ_ENTERED", object : Function() {
+                override fun xFunc() {
+                    entered.countDown()
+                    result(1)
+                }
+            })
+            (conn as SQLiteConnection).addCommitListener(object : SQLiteCommitListener {
+                override fun onCommit() {}
+                override fun onRollback() {
+                    rollbacks.incrementAndGet()
+                }
+            })
+            conn.autoCommit = false
+            conn.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (1, 'before_read')") }
+
+            val stmtRef = AtomicReference<Statement?>(null)
+            val workerErr = AtomicReference<Throwable?>(null)
+            val worker = Thread {
+                try {
+                    conn.prepareStatement(
+                        "WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_READ_ENTERED() UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) SELECT COUNT(*) FROM cnt",
+                    ).use { ps ->
+                        stmtRef.set(ps)
+                        ps.executeQuery().use { rs -> rs.next() }
+                    }
+                } catch (t: Throwable) {
+                    workerErr.set(t)
+                }
+            }
+            worker.start()
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (worker.isAlive && System.nanoTime() < deadline) {
+                runCatching { stmtRef.get()?.cancel() }
+                worker.join(20)
+            }
+            assertTrue(!worker.isAlive)
+            val rollbacksAfter = rollbacks.get()
+            val extCanWrite = DriverManager.getConnection(url, Properties().apply { setProperty("busy_timeout", "0") }).use { ext ->
+                try {
+                    ext.createStatement().use { it.executeUpdate("INSERT INTO t VALUES (99, 'ext')") }
+                    "YES"
+                } catch (e: SQLException) {
+                    "NO (${e.errorCode and 0xFF})"
+                }
+            }
+            val commitRes = try {
+                conn.commit()
+                "OK"
+            } catch (e: SQLException) {
+                "ERR (${e.errorCode and 0xFF}: ${e.message})"
+            }
+            println("[H1b READ IN WRITE TX] interrupt=${(workerErr.get() as? SQLException)?.errorCode?.and(0xFF)}, rollbacks=$rollbacksAfter, extCanWrite=$extCanWrite, commit=$commitRes")
+            runCatching { conn.rollback() }
+            runCatching { conn.autoCommit = true }
         }
     }
 }

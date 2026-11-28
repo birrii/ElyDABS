@@ -4,25 +4,28 @@ import elydabs.query.AffectedRowsMismatchException
 import elydabs.query.CommitOutcomeUncertainException
 import elydabs.query.DatabaseClosedException
 import elydabs.query.LockTimeoutException
+import elydabs.query.QueryFailureException
 import elydabs.query.TransactionFailureException
 import elydabs.query.eq
 import elydabs.query.requireAffectedRows
 import elydabs.schema.Table
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.CoroutineContext
 import org.junit.jupiter.api.io.TempDir
+import org.sqlite.Function
 import java.nio.file.Path
 import java.sql.DriverManager
 import java.sql.SQLException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -517,6 +520,142 @@ class TransactionTest {
             assertEquals("post-stale-tx-ok", db.readTransaction {
                 items.select { where { Items.id eq 21 } }.singleOrNull()?.get(Items.label)
             })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `H1 - queryTimeout on write inside transaction poisons ActiveTransaction so caught error cannot leak writes or commit`(@TempDir tempDir: Path) = runRealTimeTest {
+        val db = database {
+            sqlite(tempDir.resolve("h1_timeout_poison.db"))
+            execution { queryTimeout = 100.milliseconds }
+        }
+        db.open()
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            var subsequentWriteRejected = false
+            var subsequentReadRejected = false
+            val ex = assertFailsWith<TransactionFailureException> {
+                db.transaction {
+                    items.insert { this[Items.id] = 1; this[Items.label] = "before-timeout" }
+                    assertFailsWith<QueryFailureException> {
+                        db.execute(
+                            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) " +
+                                """INSERT INTO "items" ("id", "label") SELECT 2, CAST(COUNT(*) AS TEXT) FROM cnt""",
+                        )
+                    }
+                    // Subsequent ops inside the same block after timeout must fail with TransactionFailureException
+                    try {
+                        items.insert { this[Items.id] = 3; this[Items.label] = "must-not-autocommit" }
+                    } catch (e: TransactionFailureException) {
+                        subsequentWriteRejected = true
+                    }
+                    try {
+                        items.select().toList()
+                    } catch (e: TransactionFailureException) {
+                        subsequentReadRejected = true
+                    }
+                    // Even if block returns normally after catching errors, commit() must be rejected!
+                }
+            }
+            assertFalse(ex is CommitOutcomeUncertainException, "Poisoned tx must not attempt commit(), got: $ex")
+            assertTrue(subsequentWriteRejected, "Subsequent write after mid-tx timeout should throw TransactionFailureException")
+            assertTrue(subsequentReadRejected, "Subsequent read after mid-tx timeout should throw TransactionFailureException")
+
+            // Nothing committed (neither row 1 nor row 3), and subsequent writes/tx work cleanly
+            assertEquals(0L, items.select().count())
+            db.transaction {
+                items.insert { this[Items.id] = 10; this[Items.label] = "clean-after-poison" }
+            }
+            assertEquals(1L, items.select().count())
+            assertEquals("clean-after-poison", items.select { where { Items.id eq 10 } }.singleOrNull()?.get(Items.label))
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `H1 - mid-write cancellation inside transaction interrupts SQLite, poisons ActiveTransaction, rolls back, and leaves connection clean`(@TempDir tempDir: Path) = runRealTimeTest {
+        val entered = CountDownLatch(1)
+        val db = database {
+            sqlite(tempDir.resolve("h1_cancel_poison.db"))
+            execution { queryTimeout = 10.seconds }
+        }
+        db.openInternal { conn ->
+            Function.create(conn, "SIGNAL_TX_WRITE", object : Function() {
+                override fun xFunc() {
+                    entered.countDown()
+                    result(1)
+                }
+            })
+        }
+        try {
+            val items = db.table(Items)
+            items.createIfAbsent()
+
+            var nonCancellableWriteRejected = false
+            var cancelledWriteBlocked = false
+            var txErr: Throwable? = null
+            val job = launch {
+                try {
+                    db.transaction {
+                        items.insert { this[Items.id] = 1; this[Items.label] = "before-cancel" }
+                        try {
+                            db.execute(
+                                "WITH RECURSIVE cnt(x) AS (SELECT SIGNAL_TX_WRITE() UNION ALL SELECT x + 1 FROM cnt WHERE x < 500000000) " +
+                                    """INSERT INTO "items" ("id", "label") SELECT 2, CAST(COUNT(*) AS TEXT) FROM cnt""",
+                            )
+                        } catch (_: Throwable) {
+                            // Deliberately simulate user code catching CancellationException / Throwable and trying to continue
+                        }
+                        try {
+                            items.insert { this[Items.id] = 3; this[Items.label] = "must-not-leak" }
+                        } catch (_: CancellationException) {
+                            cancelledWriteBlocked = true
+                        }
+                        withContext(NonCancellable) {
+                            try {
+                                items.insert { this[Items.id] = 4; this[Items.label] = "must-not-leak-noncancellable" }
+                            } catch (e: TransactionFailureException) {
+                                nonCancellableWriteRejected = true
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    txErr = t
+                    throw t
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            job.cancelAndJoin()
+
+            assertTrue(cancelledWriteBlocked, "Subsequent write after mid-tx cancel should throw CancellationException")
+            assertTrue(nonCancellableWriteRejected, "Subsequent write under NonCancellable after mid-tx cancel should throw TransactionFailureException")
+            assertTrue(
+                txErr is CancellationException || (txErr is TransactionFailureException && txErr !is CommitOutcomeUncertainException),
+                "Expected CancellationException or TransactionFailureException (not CommitOutcomeUncertainException), got $txErr",
+            )
+            assertEquals(0L, items.select().count())
+
+            // Subsequent transaction must still run inside a real transaction (autoCommit properly restored)
+            assertFailsWith<IllegalStateException> {
+                db.transaction {
+                    items.insert { this[Items.id] = 20; this[Items.label] = "should-rollback-too" }
+                    throw IllegalStateException("verify autoCommit=false works on next tx")
+                }
+            }
+            assertEquals(0L, items.select().count())
+            db.transaction {
+                items.insert { this[Items.id] = 21; this[Items.label] = "ok" }
+            }
+            assertEquals(1L, items.select().count())
+            assertEquals(0, db.activeOperations)
+            assertFalse(db.isWriterLocked)
         } finally {
             db.close()
         }

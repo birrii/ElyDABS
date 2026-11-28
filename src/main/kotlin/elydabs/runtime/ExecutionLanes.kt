@@ -4,16 +4,17 @@ import elydabs.jdbc.StatementCancelSlot
 import elydabs.query.LockTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -22,7 +23,35 @@ import kotlinx.coroutines.withTimeout
 import java.sql.Connection
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration
+
+/**
+ * Runs [block] and invokes [onCancel] immediately when the enclosing coroutine enters the
+ * cancelling state (unlike `Job.invokeOnCompletion`, which waits until blocking children finish).
+ */
+internal suspend inline fun <R> withImmediateCancelHook(
+    crossinline onCancel: () -> Unit,
+    crossinline block: suspend () -> R,
+): R = coroutineScope {
+    val finished = AtomicBoolean(false)
+    val watcher = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } catch (e: CancellationException) {
+            if (!finished.get()) {
+                onCancel()
+            }
+            throw e
+        }
+    }
+    try {
+        block()
+    } finally {
+        finished.set(true)
+        watcher.cancel()
+    }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class ExecutionLanes(
@@ -123,38 +152,34 @@ internal class ExecutionLanes(
     ): R {
         val slot = StatementCancelSlot()
         activeSlots.add(slot)
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
-                slot.cancel()
-            }
-        }
         var queryOnlyEnabled = false
         return try {
-            coroutineScope {
-                val timeoutJob = if (queryTimeout.isPositive()) {
-                    launch(Dispatchers.Default) {
-                        delay(queryTimeout)
-                        slot.timeout()
-                    }
-                } else {
-                    null
-                }
-                try {
-                    withContext(dispatcher) {
-                        if (enforceReadOnly) {
-                            connection.createStatement().use { st ->
-                                st.execute("PRAGMA query_only = ON")
-                            }
-                            queryOnlyEnabled = true
+            withImmediateCancelHook(onCancel = { slot.cancel() }) {
+                coroutineScope {
+                    val timeoutJob = if (queryTimeout.isPositive()) {
+                        launch(Dispatchers.Default) {
+                            delay(queryTimeout)
+                            slot.timeout()
                         }
-                        block(connection, slot)
+                    } else {
+                        null
                     }
-                } finally {
-                    timeoutJob?.cancel()
+                    try {
+                        withContext(dispatcher) {
+                            if (enforceReadOnly) {
+                                connection.createStatement().use { st ->
+                                    st.execute("PRAGMA query_only = ON")
+                                }
+                                queryOnlyEnabled = true
+                            }
+                            block(connection, slot)
+                        }
+                    } finally {
+                        timeoutJob?.cancel()
+                    }
                 }
             }
         } finally {
-            cancelHandle.dispose()
             activeSlots.remove(slot)
             if (queryOnlyEnabled) {
                 withContext(NonCancellable + dispatcher) {
