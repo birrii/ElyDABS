@@ -148,7 +148,7 @@ Push-Location examples\kord; .\gradlew.bat clean check; Pop-Location
 - **ADR mới:** `ADR-0011` — *Paper Packaging, Shadow Relocation, and `sqlite-jdbc` Driver Strategy* (Paper `1.21.11` bundle `sqlite-jdbc` trên parent classloader → shade `ElyDABS` + relocate `kotlin`/`kotlinx.coroutines` bằng Shadow `9.6.1` với `mergeServiceFiles()`, exclude `org.xerial:sqlite-jdbc` trong `shadowJar` và gọi `Class.forName("org.sqlite.JDBC")` ở `onEnable()`).
 
 ### 4.3 Phase 5 (P0) — Migration tối giản (`DONE`)
-- **Việc đã làm:** Implement `migrations { version(n, disableForeignKeys = false) { ... } }`, `Database.migrate(migrations): MigrationReport`, `MigrationException`, giữ writer lane xuyên suốt lượt migrate, từng version trong 1 write transaction (`BEGIN IMMEDIATE`) + `PRAGMA user_version = n`, rollback toàn bộ khi lỗi, kiểm chứng `PRAGMA foreign_keys = OFF` no-op trong tx và rebuild-table thật kèm `PRAGMA foreign_key_check` trước `COMMIT`. Đã chuyển Ktor & Bukkit (và Kord) sang dùng `db.migrate`.
+- **Việc đã làm:** Implement `migrations { version(n, disableForeignKeys = false) { ... } }`, `Database.migrate(migrations): MigrationReport`, `MigrationException`, giữ writer lane xuyên suốt lượt migrate, từng version trong 1 write transaction (`BEGIN IMMEDIATE`) + `PRAGMA user_version = n`, rollback bước bị lỗi, các bước trước giữ nguyên, kiểm chứng `PRAGMA foreign_keys = OFF` no-op trong tx và rebuild-table thật kèm `PRAGMA foreign_key_check` trước `COMMIT`. Đã chuyển Ktor & Bukkit (và Kord) sang dùng `db.migrate`.
 - **Chữ ký public API mới:**
   ```kotlin
   class MigrationException(
