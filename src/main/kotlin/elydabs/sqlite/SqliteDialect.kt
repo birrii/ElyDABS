@@ -165,7 +165,11 @@ open class SqliteDialect(
             sb.append(" ORDER BY ")
             sb.append(stmt.orderBy.joinToString(", ") { "${qualified(it.column)} ${if (it.ascending) "ASC" else "DESC"}" })
         }
-        stmt.limit?.let { sb.append(" LIMIT ").append(it) }
+        when {
+            stmt.limit != null && stmt.offset != null -> sb.append(" LIMIT ").append(stmt.limit).append(" OFFSET ").append(stmt.offset)
+            stmt.limit != null -> sb.append(" LIMIT ").append(stmt.limit)
+            stmt.offset != null -> sb.append(" LIMIT -1 OFFSET ").append(stmt.offset)
+        }
         return CompiledStatement(sb.toString(), bindings)
     }
 

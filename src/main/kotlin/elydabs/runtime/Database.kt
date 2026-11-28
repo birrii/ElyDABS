@@ -48,6 +48,13 @@ import java.util.concurrent.atomic.AtomicReference
 fun database(block: DatabaseConfigBuilder.() -> Unit): Database =
     Database(DatabaseConfigBuilder().apply(block).build())
 
+data class Page<R>(
+    val items: List<R>,
+    val page: Int,
+    val pageSize: Int,
+    val hasNext: Boolean,
+)
+
 class Query<R> internal constructor(
     private val db: Database,
     private val statement: SelectStatement,
@@ -57,6 +64,35 @@ class Query<R> internal constructor(
 
     fun <U> map(transform: (R) -> U): Query<U> =
         Query(db, statement) { row -> transform(mapper(row)) }
+
+    fun limit(n: Int): Query<R> {
+        if (n < 0) throw InvalidQueryException("Limit must be non-negative: $n")
+        return Query(db, statement.copy(limit = n), mapper)
+    }
+
+    fun offset(n: Int): Query<R> {
+        if (n < 0) throw InvalidQueryException("Offset must be non-negative: $n")
+        return Query(db, statement.copy(offset = n), mapper)
+    }
+
+    suspend fun page(page: Int, pageSize: Int): Page<R> {
+        if (page < 1) throw InvalidQueryException("page must be >= 1, got $page")
+        if (pageSize < 1) throw InvalidQueryException("pageSize must be >= 1, got $pageSize")
+        val computedOffset = try {
+            Math.multiplyExact(page - 1, pageSize)
+        } catch (e: ArithmeticException) {
+            throw InvalidQueryException("Pagination offset overflow for page=$page, pageSize=$pageSize")
+        }
+        val fetchLimit = try {
+            Math.addExact(pageSize, 1)
+        } catch (e: ArithmeticException) {
+            throw InvalidQueryException("Pagination pageSize overflow: $pageSize")
+        }
+        val rows = db.executeSelect(statement.copy(limit = fetchLimit, offset = computedOffset))
+        val hasNext = rows.size > pageSize
+        val items = (if (hasNext) rows.subList(0, pageSize) else rows).map(mapper)
+        return Page(items = items, page = page, pageSize = pageSize, hasNext = hasNext)
+    }
 
     suspend fun toList(): List<R> = db.executeSelect(statement).map(mapper)
 
@@ -71,8 +107,8 @@ class Query<R> internal constructor(
     }
 
     suspend fun count(): Long {
-        if (statement.limit != null) {
-            throw InvalidQueryException("count() is not supported on a query with limit()")
+        if (statement.limit != null || statement.offset != null) {
+            throw InvalidQueryException("count() is not supported on a query with limit() or offset()")
         }
         val compiled = db.dialect.compile(statement.copy(columns = listOf(statement.table.columns.first()), orderBy = emptyList()))
         val fromIdx = compiled.sql.indexOf(" FROM ")

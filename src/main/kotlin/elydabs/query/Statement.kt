@@ -50,6 +50,7 @@ data class SelectStatement(
     val where: Predicate?,
     val orderBy: List<OrderBy>,
     val limit: Int?,
+    val offset: Int? = null,
 ) : Statement
 
 data class UpdateStatement(
@@ -186,6 +187,7 @@ class SelectBuilder internal constructor(private val table: Table) {
     private var predicate: Predicate? = null
     private val orders = mutableListOf<OrderBy>()
     private var limitValue: Int? = null
+    private var offsetValue: Int? = null
 
     fun columns(vararg cols: Column<*>) {
         if (cols.isEmpty()) throw InvalidQueryException("Select columns cannot be empty")
@@ -209,9 +211,14 @@ class SelectBuilder internal constructor(private val table: Table) {
         limitValue = n
     }
 
+    fun offset(n: Int) {
+        if (n < 0) throw InvalidQueryException("Offset must be non-negative: $n")
+        offsetValue = n
+    }
+
     internal fun build(): SelectStatement {
         table.freeze()
-        return SelectStatement(table, selected ?: table.columns, predicate, orders.toList(), limitValue)
+        return SelectStatement(table, selected ?: table.columns, predicate, orders.toList(), limitValue, offsetValue)
     }
 }
 
