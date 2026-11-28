@@ -50,4 +50,6 @@ class RawRow internal constructor(private val values: Map<String, Any?>) {
     fun blobOrNull(name: String): ByteArray? = raw(name)?.let(BlobSqlType::fromRaw)
     fun bigDecimal(name: String, scale: Int = 2): BigDecimal = BigDecimalSqlType(scale).fromRaw(raw(name))
     fun bigDecimalOrNull(name: String, scale: Int = 2): BigDecimal? = raw(name)?.let(BigDecimalSqlType(scale)::fromRaw)
+    fun <T> get(name: String, type: elydabs.schema.SqlType<T>): T = type.fromRaw(raw(name))
+    fun <T : Any> getOrNull(name: String, type: elydabs.schema.SqlType<T>): T? = raw(name)?.let(type::fromRaw)
 }

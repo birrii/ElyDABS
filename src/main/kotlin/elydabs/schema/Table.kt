@@ -120,6 +120,10 @@ abstract class Table(val tableName: String) {
     protected fun blob(name: String? = null): ColumnBuilder<ByteArray> = ColumnBuilder(name, BlobSqlType)
     protected fun bigDecimal(scale: Int = 2, name: String? = null): ColumnBuilder<BigDecimal> =
         ColumnBuilder(name, BigDecimalSqlType(scale))
+    protected fun <T : Any> custom(type: SqlType<T>, name: String? = null): ColumnBuilder<T> {
+        if (type.nullable) throw SchemaException("custom() requires a non-nullable SqlType; chain .nullable() on the column instead")
+        return ColumnBuilder(name, type)
+    }
 
     protected fun <T : Any> ColumnBuilder<T>.nullable(): ColumnBuilder<T?> =
         ColumnBuilder(explicitName, NullableSqlType(type), isPrimaryKey = false, defaultValue = defaultValue, hasDefault = hasDefault)

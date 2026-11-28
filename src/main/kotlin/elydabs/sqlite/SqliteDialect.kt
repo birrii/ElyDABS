@@ -229,17 +229,17 @@ open class SqliteDialect(
 
     private fun maxLengthOf(type: SqlType<*>): Int? = when (type) {
         is NullableSqlType<*> -> maxLengthOf(type.inner)
+        is elydabs.schema.MappedSqlType<*, *> -> maxLengthOf(type.base)
         is StringSqlType -> type.maxLength
         else -> null
     }
 
-    private fun sqliteTypeName(type: SqlType<*>): String = when (type) {
-        is NullableSqlType<*> -> sqliteTypeName(type.inner)
-        IntSqlType, LongSqlType, BooleanSqlType, InstantSqlType, is BigDecimalSqlType -> "INTEGER"
-        DoubleSqlType -> "REAL"
-        is StringSqlType, UuidSqlType -> "TEXT"
-        BlobSqlType, UuidBinarySqlType -> "BLOB"
-        else -> throw SchemaException("Unsupported SqlType for SQLite: ${type::class.simpleName}")
+    private fun sqliteTypeName(type: SqlType<*>): String {
+        val raw = type.sqlTypeName.trim().uppercase()
+        if (raw !in ALLOWED_SQLITE_TYPE_NAMES) {
+            throw SchemaException("Unsupported SQLite column type '${type.sqlTypeName}' from ${type::class.simpleName}; allowed: $ALLOWED_SQLITE_TYPE_NAMES")
+        }
+        return raw
     }
 
     private fun <T> formatDefaultLiteral(col: Column<T>): String {
@@ -254,6 +254,7 @@ open class SqliteDialect(
     }
 
     companion object : SqliteDialect() {
+        private val ALLOWED_SQLITE_TYPE_NAMES = setOf("INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC")
         fun forVersion(version: SqliteVersion): SqliteDialect = SqliteDialect(version)
     }
 }
