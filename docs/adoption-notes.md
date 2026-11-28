@@ -45,6 +45,12 @@ Tài liệu ghi nhận mọi điểm vướng thực tế gặp phải khi tích
   - Phải cấu hình `duplicatesStrategy = DuplicatesStrategy.INCLUDE` cho `META-INF/services/**` khi dùng `mergeServiceFiles()` trong Shadow `9.6.1` trên Gradle 9.7.0 để không chặn `ServiceFileTransformer`.
 - **Quyết định hiện tại:** Đã chốt thành `ADR-0011` và có task `verifyShadowJar` gắn vào `check`.
 
+### AN-7. Kord (`examples/kord/`, Kord `0.18.1` — P2)
+- **Gặp ở:** `examples/kord/` (`BotDataService.kt`, `KordBotApp.kt`).
+- **Mức độ:** P2 (Ghi nhận trải nghiệm sau Phase 5–6).
+- **Mô tả:** Event handler của Kord là coroutine-native (`kord.on<...>`) nên gọi trực tiếp `suspend` API của ElyDABS không cần wrapper scope phụ như Bukkit. Dùng `db.migrate(...)` + `Query.page(...)` + `db.schema.check(...)` rất gọn. Riêng `awardXp` vẫn vướng `AN-1` (phải chạy `upsert(...)` rồi chạy thêm 1 `select(...)` để đọc giá trị `xp` sau cộng dồn nhằm tính `level`, hoặc dùng `upsertReturning` vốn chỉ có 1 round-trip). Pattern `deferPublicResponse()` trước khi chạm DB đảm bảo không vượt giới hạn ack ~3 giây của Discord.
+- **Quyết định hiện tại:** Không cần sửa core.
+
 ---
 
 ## 2. Đánh giá tổng quan tính tiện dụng (Ergonomics)
