@@ -1,6 +1,6 @@
 # Báo cáo Hardening ElyDABS (H1–H10)
 
-> **Trạng thái hiện tại:** Đã hoàn tất hợp nhất và kiểm chứng **H1–H9** trên `main` (`3e562bd`); đang chờ kết quả chạy stress 50x (**H10**).
+> **Trạng thái hiện tại:** **HOÀN TẤT TOÀN BỘ H1–H10** trên `main` (từ baseline `721eed2`). Mọi `clean check` ở root (`120/120` tests + `2/2` benchmarkTest) và 3 example (`14/14` tests), cùng **2,750/2,750** lượt stress 50x đều **PASS 100%**.
 
 ---
 
@@ -17,7 +17,7 @@
 | **H7** | Tách `ReadOnlySqlGuard` + table-driven & fuzz tests | `DONE` | Tách `ReadOnlySqlGuard.kt` khỏi `Database.kt`; 250 nested-CTE `SELECT` fuzz cases (0 false positive) + 150 CTE DML cases đều pass. | `9470cc4` |
 | **H8** | `BoundTable.updateReturning` / `deleteReturning` + examples | `DONE` | Thêm `updateReturning`/`deleteReturning`, chặn `returning(...)` trên write trả `Int`, bỏ `SELECT` dư trong Ktor/Bukkit/Kord (cùng sửa chữ câu ở `docs/REPORT.md` §4.3). | `f42966e`, `f4d7793`, `014a6b6` |
 | **H9** | Microbenchmark (`query_only` & `asFlow` 100k dòng) | `DONE` | `PRAGMA query_only`: 1.22x–1.32x (<3x, giữ nguyên). `asFlow` trên `SingleThreadDispatcher`: 20.66x chậm hơn `toList()`; đã áp dụng batch `256` (`AS_FLOW_BATCH_SIZE = 256`) kéo về `69.16 ms` (**22.04x nhanh hơn**, `1.06x` vs `toList()`). | `2778ce9`, `328b2a5`, `3e562bd` |
-| **H10** | Stress 50x toàn bộ concurrency tests | `IN_PROGRESS` | Đang chạy lặp 50 lần trên `TransactionTest`, `EconomyTransactionTest`, `DatabaseLanesAndLifecycleTest`, `FlowTest`, `MigrationTest`. | — |
+| **H10** | Stress 50x toàn bộ concurrency tests | `DONE` | Chạy lặp 50 lần song song trên 4 luồng worker + 1 luồng tải ghi SQLite WAL nền (`TransactionTest`, `EconomyTransactionTest`, `DatabaseLanesAndLifecycleTest`, `FlowTest`, `MigrationTest`, `CleanupErrorsH4Test`): **2,750/2,750 PASS (100%, 0 failures, 0 flaky)** trong `77.62s`. | *(verified on `3e562bd`)* |
 
 ---
 
@@ -116,3 +116,51 @@
   - **Đo lại sau sửa (`3e562bd`):**
     - `Dispatchers.Default`: `asFlow()` **`74.59 ms`** (`1,340,583 rows/s`) vs `toList()` `77.52 ms` → **0.96x**.
     - `SingleThreadDispatcher`: `asFlow()` **`69.16 ms`** (`1,445,977 rows/s`) vs `toList()` `65.49 ms` → **1.06x** (**nhanh hơn 22.04x** so với trước khi sửa!).
+
+### H10. Stress 50x toàn bộ concurrency tests dưới tải (`DONE`)
+- **Thiết lập:** Chạy lặp 50 vòng đầy đủ qua JUnit Platform `Launcher` trên **4 worker threads song song** kết hợp **1 thread nền ghi WAL liên tục (`h10-bg-sqlite-load`)** trên commit `3e562bd`.
+- **Kết quả (`77.62s` wall time):** **2,750/2,750 PASS (100% pass rate, 0 failures, 0 aborted, 0 skipped, 0 test flaky):**
+
+| Test Class | Vòng lặp | Pass / Tổng | Fail | CPU sum (s) |
+|---|---:|---:|---:|---:|
+| `TransactionTest` | 50/50 | **650 / 650** | 0 | 82.72 |
+| `EconomyTransactionTest` | 50/50 | **100 / 100** | 0 | 47.70 |
+| `DatabaseLanesAndLifecycleTest` | 50/50 | **800 / 800** | 0 | 104.90 |
+| `FlowTest` | 50/50 | **450 / 450** | 0 | 25.10 |
+| `MigrationTest` | 50/50 | **450 / 450** | 0 | 19.86 |
+| `CleanupErrorsH4Test` | 50/50 | **300 / 300** | 0 | 17.97 |
+| **Tổng H10** | **50/50** | **2,750 / 2,750 (100%)** | **0** | **298.25** |
+
+---
+
+## 3. Kiểm chứng tổng thể cuối đợt Hardening
+
+- **Root (`.\gradlew.bat clean check --console=plain`):** **23 test classes, 120/120 PASS** trong `23.93s` (`@Tag("benchmark")` tách sang `.\gradlew.bat benchmarkTest` — **2/2 PASS**, `16s`).
+- **`examples/ktor` (`.\gradlew.bat clean check --console=plain`):** **1 test class, 6/6 PASS** trong `9.77s`.
+- **`examples/bukkit` (`.\gradlew.bat clean check --console=plain`):** **1 test class, 5/5 PASS** + `verifyShadowJar` (`4,316,858` bytes, `2,229` entries) trong `13.88s`. *(Chưa smoke test trên server Paper thật.)*
+- **`examples/kord` (`.\gradlew.bat clean check --console=plain`):** **1 test class, 3/3 PASS** trong `7.45s`. *(Không kết nối Discord Gateway thật.)*
+- **Tổng hợp:** **26 test classes, 134/134 PASS** (+ 2/2 benchmark tests + 2,750/2,750 stress tests).
+
+---
+
+## 4. Bảng commit Hardening (`721eed2` → HEAD)
+
+| Hash | Message | Mục |
+|---|---|---|
+| `9470cc4` | `H7: extract ReadOnlySqlGuard with table-driven and fuzz tests` | H7 |
+| `067c0a2` | `H2: enforce ExecutionSqlGuard and harden ReadOnlySqlGuard with ADR-0015` | H2 |
+| `3ce0bc5` | `Guard asFlow() collection against re-entrant DB calls (H5)` | H5 |
+| `f42966e` | `Add BoundTable.updateReturning and deleteReturning with returning guards (H8)` | H8 |
+| `f4d7793` | `Use updateReturning and upsertReturning in examples to drop redundant SELECTs (H8)` | H8 |
+| `014a6b6` | `Fix migration rollback wording in docs/REPORT.md section 4.3` | Sửa `REPORT.md` §4.3 |
+| `4edbbf1` | `Initialize docs/HARDENING.md with H7, H2, H5, H8, and H9` | Báo cáo |
+| `2778ce9` | `Add H9 microbenchmarks (PRAGMA query_only and asFlow batching)` | H9 |
+| `328b2a5` | `Exclude benchmark tag from test and add benchmarkTest task` | H9 |
+| `cc38a1a` | `H1: poison ActiveTransaction on interrupt/timeout and fire cancel hook immediately` | H1 |
+| `f305071` | `H3: add configurable transactionTimeout for transaction, readTransaction, and migrate` | H3 |
+| `557670a` | `H4: replace swallowed cleanup runCatching with dirty connection replacement and ADR-0014` | H4 |
+| `c98361e` | `H6: add deterministic cancel-around-commit tests using SQLiteCommitListener` | H6 |
+| `3e562bd` | `Batch asFlow row materialization (batchSize=256) in JdbcAdapter and Database` | H9 (tối ưu >3x) |
+| `9084ae2` | `Update DATABASE_DESIGN.md sections 10, 11, and 12 for H1-H9` | Doc sync |
+| `aa04fa7` | `Update docs/HARDENING.md with H1, H3, H4, H6, and H9 batching results` | Báo cáo |
+| *(HEAD)* | `Finalize docs/HARDENING.md with H10 stress and verification totals` | Báo cáo cuối |
