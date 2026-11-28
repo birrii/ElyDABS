@@ -1,6 +1,6 @@
 # Báo cáo Tiến độ & Kiểm chứng ElyDABS
 
-> **Trạng thái hiện tại:** Đã hoàn tất **Bước 0 (M0)** và **Phase 4 (P0)** (gồm `mavenLocal`, `examples/ktor/`, `examples/bukkit/` + `ADR-0011` + `verifyShadowJar`, `docs/adoption-notes.md`, đồng bộ `DATABASE_DESIGN.md` và push lên `origin/main`). Đang chuyển sang **Phase 5 (P0 — Migration tối giản)**.
+> **Trạng thái hiện tại:** Đã hoàn tất toàn bộ **P0** gồm **Bước 0 (M0)**, **Phase 4 (P0)** và **Phase 5 (P0 — Migration tối giản)**, tất cả xanh và đã push lên `origin/main`. Đang triển khai **Phase 6 (P1)**.
 
 ---
 
@@ -14,14 +14,14 @@
 | Bước 0 — Cập nhật `DATABASE_DESIGN.md` & khởi tạo `docs/REPORT.md` | P0 | `DONE` | Đã đồng bộ mục 10, 11, 21 và khởi tạo đầy đủ 12 mục báo cáo. |
 | Phase 4 (M1-A) — `mavenLocal` publication | P0 | `DONE` | Đã cấu hình `maven-publish` (`elydabs:ElyDABS:0.1.0-SNAPSHOT`), verify `publishToMavenLocal test` xanh (`aaa2cdf`). |
 | Phase 4 (M1-B) — Example Ktor (`examples/ktor/`) | P0 | `DONE` | Composite build độc lập (`includeBuild`), Ktor `3.6.2`, lifecycle hooks, GET reader lane, write tx, chứng minh app-scoped write sống sót khi request bị cancel (`2bb241d`, 6/6 tests xanh, 3/3 reruns xanh). |
-| Phase 4 (M1-C) — Example Bukkit/Paper (`examples/bukkit/` + `ADR-0011`) | P0 | `DONE` | Đã chốt `ADR-0011` (`0058186`), implement Homes + Economy tách domain, Shadow JAR `4,098,338` bytes qua `verifyShadowJar` + 5/5 unit/concurrency tests (200 concurrent transfers, shutdown drain), 3/3 reruns xanh (`244c631`). **Chưa smoke test trên server Paper thật.** |
+| Phase 4 (M1-C) — Example Bukkit/Paper (`examples/bukkit/` + `ADR-0011`) | P0 | `DONE` | Đã chốt `ADR-0011` (`0058186`), implement Homes + Economy tách domain, Shadow JAR qua `verifyShadowJar` + 5/5 unit/concurrency tests (200 concurrent transfers, shutdown drain), 3/3 reruns xanh (`244c631`). **Chưa smoke test trên server Paper thật.** |
 | Phase 4 (M1-D) — `docs/adoption-notes.md` & cập nhật `DATABASE_DESIGN.md` | P0 | `DONE` | Đã ghi 6 adoption notes ưu tiên (`0bb1824`) và cập nhật `DATABASE_DESIGN.md` mục 16, 21 (`687ab9d`). |
-| Phase 5 — Migration (`user_version`, `db.migrate`, rebuild-table) | P0 | `PENDING` | Chuẩn bị thực hiện. |
-| Phase 6 — Custom `SqlType`, Pagination, Aggregation, 2-table Join, `asFlow`, Drift check | P1 | `PENDING` | Chưa thực hiện. |
+| Phase 5 — Migration (`user_version`, `db.migrate`, rebuild-table, `ADR-0012`) | P0 | `DONE` | `migrations { version(n, disableForeignKeys) }` + `db.migrate(migrations)`, kiểm chứng thực nghiệm `PRAGMA foreign_keys` no-op trong tx & rebuild-table với `PRAGMA foreign_key_check` (`a6dc559`, `2502c66`, 9/9 tests, 3/3 reruns), đã chuyển Ktor & Bukkit sang dùng `db.migrate` (`803d2b9`). |
+| Phase 6 — Custom `SqlType`, Pagination, Aggregation, 2-table Join, `asFlow`, Drift check | P1 | `PENDING` | Chuẩn bị thực hiện. |
 | Phase 4 (P2) — Kord bot example | P2 | `PENDING` | Chưa thực hiện. |
 
-- **Trạng thái branch `main`:** Xanh (`root`: 69/69, `examples/ktor`: 6/6, `examples/bukkit`: 5/5 + `verifyShadowJar`).
-- **Số commit mới từ `40c9168`:** 17 commits trên `main` (đã push toàn bộ lên `origin/main`).
+- **Trạng thái branch `main`:** Xanh (`root`: 78/78, `examples/ktor`: 6/6, `examples/bukkit`: 5/5 + `verifyShadowJar`).
+- **Số commit mới từ `40c9168`:** 22 commits trên `main` (đã push toàn bộ lên `origin/main`).
 
 ---
 
@@ -46,7 +46,12 @@
 | `244c631` | `Add Bukkit/Paper Homes + Economy example with Shadow verification` | Phase 4 (M1-C) |
 | `0bb1824` | `Add Phase 4 adoption notes` | Phase 4 (M1-D) |
 | `687ab9d` | `Update DATABASE_DESIGN.md for Phase 4 Paper/Shadow findings` | Phase 4 (M1-D) |
-| *(HEAD)* | `Update docs/REPORT.md for Phase 4 completion` | Phase 4 |
+| `2f6c164` | `Update docs/REPORT.md for Phase 4 completion` | Phase 4 |
+| `a6dc559` | `Add user_version migrations with table-rebuild foreign_key_check` | Phase 5 |
+| `2502c66` | `Add ADR-0012 for migrations and table-rebuild foreign keys` | Phase 5 |
+| `803d2b9` | `Migrate Ktor and Bukkit examples from createIfAbsent to db.migrate` | Phase 5 |
+| `25fb2b8` | `Update DATABASE_DESIGN.md section 13 for verified migrations` | Phase 5 |
+| *(HEAD)* | `Update docs/REPORT.md for Phase 5 completion` | Phase 5 |
 
 ---
 
@@ -141,8 +146,33 @@
 - **M1-D (`docs/adoption-notes.md` & `DATABASE_DESIGN.md` — `DONE`, `0bb1824`, `687ab9d`):**
   - Ghi nhận 6 adoption notes (`AN-1` đến `AN-6`) trong `docs/adoption-notes.md`. Không phát hiện bug trong core nên chưa sửa core ở Phase 4; `AN-4` (index & FK) sẽ được xử lý ngay ở Phase 5 bằng migrations.
 
-### Phase 5 — Migration tối giản (`PENDING`)
-- Chưa thực hiện.
+### Phase 5 — Migration tối giản (`DONE`)
+- **Việc đã làm (`a6dc559`, `2502c66`, `803d2b9`, `25fb2b8`):**
+  - Thêm `MigrationException`, `MigrationScope`, `Migration`, `MigrationReport`, `Migrations`, `MigrationsBuilder`, `migrations {}`, và `suspend fun Database.migrate(migrations: Migrations): MigrationReport`.
+  - Lưu version bằng `PRAGMA user_version`, forward-only, liên tục từ `1`, không trùng, không tự chạy trong `open()`, cấm gọi bên trong transaction (`TransactionFailureException`), DB version > code version ném `MigrationException` (không hạ).
+  - Giữ writer lane xuyên suốt toàn bộ lượt `migrate()` để writer chờ sẵn xếp hàng tuần tự; từng bước chạy trong write transaction riêng (`BEGIN IMMEDIATE`) và rollback hoàn toàn (kể cả `user_version`) khi lỗi.
+  - Hỗ trợ `version(n, disableForeignKeys = true)` theo thủ tục 12 bước chính thức của SQLite `ALTER TABLE`: tắt `PRAGMA foreign_keys = OFF` ngoài transaction, chạy `PRAGMA foreign_key_check` trước `PRAGMA user_version` và `COMMIT` (ném `MigrationException` và rollback nếu phát hiện orphan), rồi khôi phục `PRAGMA foreign_keys = ON` sau `autoCommit = true` trong `NonCancellable`.
+  - Đã chuyển cả `examples/ktor` và `examples/bukkit` sang `db.migrate(SCHEMA_MIGRATIONS)` kèm `INDEX` và `FOREIGN KEY` tường minh.
+- **Public API mới:**
+  ```kotlin
+  class MigrationException(message: String, cause: Throwable? = null, sqlState: String? = null, vendorCode: Int? = null) : DatabaseException
+  @ElyDabsDsl class MigrationScope internal constructor(val db: Database) {
+      suspend fun execute(sql: String, vararg params: Any?): Int
+      fun query(sql: String, vararg params: Any?): RawQuery<RawRow>
+      fun <T : Table> table(table: T): BoundTable<T>
+  }
+  class Migration internal constructor(val version: Int, val disableForeignKeys: Boolean = false, ...)
+  data class MigrationReport(val previousVersion: Int, val currentVersion: Int, val appliedVersions: List<Int>)
+  class Migrations internal constructor(val steps: List<Migration>) { val latestVersion: Int }
+  @ElyDabsDsl class MigrationsBuilder internal constructor() {
+      fun version(version: Int, disableForeignKeys: Boolean = false, block: suspend MigrationScope.() -> Unit)
+  }
+  fun migrations(block: MigrationsBuilder.() -> Unit): Migrations
+  suspend fun Database.migrate(migrations: Migrations): MigrationReport
+  ```
+- **ADR mới:**
+  - `ADR-0012`: *SQLite `user_version` Migrations and Table-Rebuild `PRAGMA foreign_keys` Protocol* — Chốt việc tắt `PRAGMA foreign_keys` ngoài transaction khi `disableForeignKeys = true`, kiểm `PRAGMA foreign_key_check` trước `COMMIT`, và giữ writer lane xuyên suốt `db.migrate()`.
+- **Kiểm chứng:** Root `clean check` 43s (78/78 tests, 14 classes); `MigrationTest` 9/9 tests (0.644s) chạy lặp 3/3 PASS (8s, 6s, 6s); `examples/ktor` `clean check` 7s (6/6 PASS); `examples/bukkit` `clean check` 9s (5/5 PASS + `verifyShadowJar` `4,127,562` bytes).
 
 ### Phase 6 — Tính năng nâng cao (`PENDING`)
 - Chưa thực hiện.
